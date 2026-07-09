@@ -1,0 +1,5 @@
+tiers:
+  fast:  {model: "<FAST_MODEL_ID>",  max_tokens: 2048}
+  mid:   {model: "<MID_MODEL_ID>",   max_tokens: 4096}
+  deep:  {model: "<DEEP_MODEL_ID>",  max_tokens: 8192}
+agent_tiers: {triage: fast, research: mid, forecast: deep, challenge: mid}

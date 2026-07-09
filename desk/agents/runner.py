@@ -1,0 +1,210 @@
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import anthropic
+import yaml
+from pydantic import BaseModel, ValidationError
+
+from config.settings import get_settings
+from desk.agents.schemas import (
+    AgentInput,
+    CaseTrigger,
+    CounterThesis,
+    EvidencePack,
+    ForecastOutput,
+    document_ids_in_model,
+    verify_quote_spans,
+)
+from desk.db.json import jsonb
+from desk.db.pool import connection
+from desk.ids import new_id
+from desk.ledger.hashing import sha256_hex
+
+ROOT = Path(__file__).resolve().parents[2]
+PROMPT_DIR = ROOT / "desk" / "agents" / "prompts"
+MODELS_PATH = ROOT / "config" / "models.yaml"
+
+OUTPUT_MODELS: dict[str, type[BaseModel]] = {
+    "triage": CaseTrigger,
+    "research": EvidencePack,
+    "forecast": ForecastOutput,
+    "challenge": CounterThesis,
+}
+
+
+class AgentValidationError(ValueError):
+    pass
+
+
+def run_agent(agent: str, case_id: str | None, input_obj: BaseModel) -> BaseModel:
+    if agent not in OUTPUT_MODELS:
+        raise ValueError(f"unknown agent: {agent}")
+    output_model = OUTPUT_MODELS[agent]
+    tier = load_agent_tier(agent)
+    prompt = render_prompt(agent, input_obj, output_model)
+    retry_error: str | None = None
+
+    for _attempt in range(2):
+        attempt_prompt = prompt
+        if retry_error is not None:
+            attempt_prompt = prompt + "\n\nValidation errors from prior attempt:\n" + retry_error
+        output, error = _invoke_validate_log(
+            agent=agent,
+            case_id=case_id,
+            input_obj=input_obj,
+            output_model=output_model,
+            prompt_text=attempt_prompt,
+            model_id=tier["model"],
+            max_tokens=int(tier["max_tokens"]),
+        )
+        if output is not None:
+            if case_id is not None:
+                with connection() as conn, conn.transaction():
+                    conn.execute(
+                        """
+                            INSERT INTO case_events (id, case_id, event_type, actor, payload)
+                            VALUES (%s, %s, 'agent_output', %s, %s)
+                            """,
+                        (new_id(), case_id, agent, jsonb(output.model_dump(mode="json"))),
+                    )
+            return output
+        retry_error = error
+
+    raise AgentValidationError(retry_error or "agent validation failed")
+
+
+def run_agent_from_payload(payload: dict[str, Any]) -> BaseModel:
+    agent = payload["agent"]
+    case_id = payload.get("case_id")
+    input_obj = AgentInput.model_validate(payload.get("input", {}))
+    return run_agent(agent, case_id, input_obj)
+
+
+def load_agent_tier(agent: str) -> dict[str, Any]:
+    config = yaml.safe_load(MODELS_PATH.read_text(encoding="utf-8"))
+    tier_name = config["agent_tiers"][agent]
+    return dict(config["tiers"][tier_name])
+
+
+def render_prompt(agent: str, input_obj: BaseModel, output_model: type[BaseModel]) -> str:
+    template = (PROMPT_DIR / f"{agent}.md").read_text(encoding="utf-8")
+    input_json = input_obj.model_dump(mode="json")
+    format_vars = dict(input_json)
+    format_vars["input_json"] = json.dumps(input_json, sort_keys=True)
+    format_vars["EVIDENCE"] = input_json.get("EVIDENCE", "")
+    format_vars["schema"] = json.dumps(output_model.model_json_schema(), sort_keys=True)
+    return template.format(**format_vars)
+
+
+def _invoke_validate_log(
+    *,
+    agent: str,
+    case_id: str | None,
+    input_obj: BaseModel,
+    output_model: type[BaseModel],
+    prompt_text: str,
+    model_id: str,
+    max_tokens: int,
+) -> tuple[BaseModel | None, str | None]:
+    started = time.monotonic()
+    text: str | None = None
+    output_json: dict[str, Any] | None = None
+    error: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+    try:
+        text, input_tokens, output_tokens = call_anthropic(prompt_text, model_id, max_tokens)
+        output = output_model.model_validate_json(text)
+        referential_checks(output)
+        output_json = output.model_dump(mode="json")
+        valid = True
+    except (ValidationError, ValueError, json.JSONDecodeError, anthropic.APIError) as exc:
+        output = None
+        valid = False
+        error = str(exc)
+        if text is not None:
+            try:
+                output_json = json.loads(text)
+            except json.JSONDecodeError:
+                output_json = None
+
+    latency_ms = int((time.monotonic() - started) * 1000)
+    with connection() as conn, conn.transaction():
+        conn.execute(
+            """
+                INSERT INTO agent_calls (
+                  id, case_id, agent, model_id, prompt_sha256, prompt_text,
+                  input_json, output_json, valid, error, input_tokens,
+                  output_tokens, latency_ms
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+            (
+                new_id(),
+                case_id,
+                agent,
+                model_id,
+                sha256_hex(prompt_text.encode("utf-8")),
+                prompt_text,
+                jsonb(input_obj.model_dump(mode="json")),
+                jsonb(output_json) if output_json is not None else None,
+                valid,
+                error,
+                input_tokens,
+                output_tokens,
+                latency_ms,
+            ),
+        )
+    return output, error
+
+
+def call_anthropic(
+    prompt_text: str,
+    model_id: str,
+    max_tokens: int,
+) -> tuple[str, int | None, int | None]:
+    settings = get_settings()
+    client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
+    response = client.messages.create(
+        model=model_id,
+        max_tokens=max_tokens,
+        temperature=0,
+        messages=[{"role": "user", "content": prompt_text + "\n\nReturn JSON only."}],
+    )
+    text_parts = [
+        block.text for block in response.content if getattr(block, "type", None) == "text"
+    ]
+    text = "".join(text_parts).strip()
+    usage = getattr(response, "usage", None)
+    input_tokens = getattr(usage, "input_tokens", None)
+    output_tokens = getattr(usage, "output_tokens", None)
+    return text, input_tokens, output_tokens
+
+
+def referential_checks(output: BaseModel) -> None:
+    doc_ids = document_ids_in_model(output)
+    documents: dict[str, str] = {}
+    with connection() as conn:
+        for document_id in doc_ids:
+            row = conn.execute(
+                "SELECT parsed_text FROM documents WHERE id = %s AND knowledge_time <= now()",
+                (document_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"document_id does not exist: {document_id}")
+            documents[document_id] = row["parsed_text"] or ""
+
+        if isinstance(output, CaseTrigger):
+            for entity_id in output.entity_ids:
+                row = conn.execute(
+                    "SELECT id FROM entities WHERE id = %s AND knowledge_time <= now()",
+                    (entity_id,),
+                ).fetchone()
+                if row is None:
+                    raise ValueError(f"entity_id does not exist: {entity_id}")
+
+    verify_quote_spans(output, documents)

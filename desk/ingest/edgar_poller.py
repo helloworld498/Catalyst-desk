@@ -1,0 +1,163 @@
+from __future__ import annotations
+
+import logging
+from datetime import UTC, datetime
+from typing import Any
+
+import httpx
+
+from config.settings import get_settings
+from desk.db.pool import connection
+from desk.ingest._ratelimit import edgar_bucket
+from desk.ledger.documents import store_document
+from desk.pipeline.queue import enqueue
+
+LOG = logging.getLogger(__name__)
+SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik}.json"
+ARCHIVE_URL = "https://www.sec.gov/Archives/edgar/data/{cik_int}/{accession_no_dashless}/{filename}"
+FORM_TYPES = {"8-K", "10-Q", "10-K", "6-K"}
+
+
+def utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def poll_edgar() -> None:
+    settings = get_settings()
+    if "@" not in settings.edgar_user_agent:
+        raise RuntimeError("EDGAR_USER_AGENT must include contact email")
+    headers = {"User-Agent": settings.edgar_user_agent}
+
+    with httpx.Client(timeout=60, headers=headers) as client, connection() as conn:
+        universe = load_universe_ciks(conn, utcnow())
+        for entity_id, cik in universe:
+            try:
+                poll_entity(client, conn, entity_id, cik)
+            except Exception:
+                LOG.exception("edgar poll failed cik=%s", cik)
+
+
+def load_universe_ciks(conn, as_of: datetime) -> list[tuple[str, str]]:
+    rows = conn.execute(
+        """
+        SELECT entity_id, value AS cik
+        FROM entity_aliases
+        WHERE namespace = 'cik'
+          AND valid_from <= %s
+          AND (valid_to IS NULL OR valid_to > %s)
+          AND knowledge_time <= %s
+        ORDER BY value
+        """,
+        (as_of, as_of, as_of),
+    ).fetchall()
+    return [(row["entity_id"], row["cik"]) for row in rows]
+
+
+def poll_entity(client: httpx.Client, conn, entity_id: str, cik: str) -> None:
+    payload = edgar_get(client, SUBMISSIONS_URL.format(cik=cik))
+    recent = payload.get("filings", {}).get("recent", {})
+    filings = zip_recent_filings(recent)
+    for filing in filings:
+        if filing.get("form") not in FORM_TYPES:
+            continue
+        accession_no = filing["accessionNumber"]
+        if accession_exists(conn, accession_no):
+            continue
+        publisher_time = parse_acceptance_time(filing.get("acceptanceDateTime"))
+        for filename in primary_and_exhibits(client, cik, accession_no, filing):
+            url = archive_url(cik, accession_no, filename)
+            raw = edgar_get_bytes(client, url)
+            document_id = store_document(
+                source_type="edgar_filing",
+                source_url=url,
+                raw=raw,
+                publisher_time=publisher_time,
+                entity_id=entity_id,
+                meta={
+                    "accession_no": accession_no,
+                    "form_type": filing.get("form"),
+                    "primary_document": filing.get("primaryDocument"),
+                    "filename": filename,
+                },
+            )
+            enqueue(
+                "run_agent:triage",
+                {"agent": "triage", "case_id": None, "input": {"document_id": document_id}},
+            )
+
+
+def zip_recent_filings(recent: dict[str, list[Any]]) -> list[dict[str, Any]]:
+    if not recent:
+        return []
+    keys = list(recent)
+    rows = []
+    for values in zip(*(recent[key] for key in keys), strict=False):
+        rows.append(dict(zip(keys, values, strict=False)))
+    return rows
+
+
+def accession_exists(conn, accession_no: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM documents WHERE meta->>'accession_no' = %s LIMIT 1",
+        (accession_no,),
+    ).fetchone()
+    return row is not None
+
+
+def primary_and_exhibits(
+    client: httpx.Client,
+    cik: str,
+    accession_no: str,
+    filing: dict[str, Any],
+) -> list[str]:
+    filenames = [filing["primaryDocument"]]
+    accession_no_dashless = accession_no.replace("-", "")
+    index_url = (
+        f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{accession_no_dashless}/index.json"
+    )
+    try:
+        index = edgar_get(client, index_url)
+    except httpx.HTTPError:
+        return filenames
+    for item in index.get("directory", {}).get("item", []):
+        name = item.get("name", "")
+        if name.upper().startswith("EX-99"):
+            filenames.append(name)
+    return list(dict.fromkeys(filenames))
+
+
+def parse_acceptance_time(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
+
+
+def archive_url(cik: str, accession_no: str, filename: str) -> str:
+    return ARCHIVE_URL.format(
+        cik_int=int(cik),
+        accession_no_dashless=accession_no.replace("-", ""),
+        filename=filename,
+    )
+
+
+def edgar_get(client: httpx.Client, url: str) -> dict:
+    edgar_bucket.wait()
+    response = client.get(url)
+    response.raise_for_status()
+    return response.json()
+
+
+def edgar_get_bytes(client: httpx.Client, url: str) -> bytes:
+    edgar_bucket.wait()
+    response = client.get(url)
+    response.raise_for_status()
+    return response.content
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO)
+    poll_edgar()
+
+
+if __name__ == "__main__":
+    main()

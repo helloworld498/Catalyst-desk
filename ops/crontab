@@ -1,0 +1,6 @@
+# UTC. All entries invoke the uv venv python.
+45 21 * * 1-5  cd /srv/catalyst-desk && uv run python -m desk.jobs.snapshot_eod
+15 22 * * 1-5  cd /srv/catalyst-desk && uv run python -m desk.jobs.snapshot_consensus
+*/10 10-22 * * 1-5 cd /srv/catalyst-desk && uv run python -m desk.jobs.poll_edgar
+0 23 * * 1-5   cd /srv/catalyst-desk && uv run python -m desk.jobs.resolve_contracts
+# worker runs under systemd (ops/catalyst-worker.service), not cron
