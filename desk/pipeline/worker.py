@@ -2,28 +2,46 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
 
-from desk.agents.runner import run_agent_from_payload
 from desk.ingest.edgar_poller import poll_edgar
 from desk.ingest.fmp_consensus import snapshot_consensus
 from desk.ingest.polygon_eod import snapshot_eod
 from desk.ledger.documents import parse_document, store_document
-from desk.pipeline.queue import Job, claim, complete, fail, reap_stale_locks
+from desk.pipeline.orchestrator import (
+    handle_challenge,
+    handle_forecast,
+    handle_research,
+    handle_triage,
+    maybe_enqueue_triage,
+)
+from desk.pipeline.queue import Job, claim, complete, fail, heartbeat, reap_stale_locks
 from desk.scoring.resolution import mark_resolution_due
 
 LOG = logging.getLogger(__name__)
 Handler = Callable[[dict[str, Any]], None]
 
+AGENT_HANDLERS: dict[str, Handler] = {
+    "triage": handle_triage,
+    "research": handle_research,
+    "forecast": handle_forecast,
+    "challenge": handle_challenge,
+}
+
 
 def handle_parse_document(payload: dict[str, Any]) -> None:
     parse_document(payload["document_id"])
+    maybe_enqueue_triage(payload["document_id"])
 
 
 def handle_run_agent(payload: dict[str, Any]) -> None:
-    run_agent_from_payload(payload)
+    handler = AGENT_HANDLERS.get(payload.get("agent", ""))
+    if handler is None:
+        raise ValueError(f"unknown agent payload: {payload.get('agent')}")
+    handler(payload)
 
 
 def handle_ingest_document(payload: dict[str, Any]) -> None:
@@ -58,10 +76,10 @@ def handle_poll_edgar(payload: dict[str, Any]) -> None:
 DISPATCH: dict[str, Handler] = {
     "parse_document": handle_parse_document,
     "run_agent": handle_run_agent,
-    "run_agent:triage": handle_run_agent,
-    "run_agent:research": handle_run_agent,
-    "run_agent:forecast": handle_run_agent,
-    "run_agent:challenge": handle_run_agent,
+    "run_agent:triage": handle_triage,
+    "run_agent:research": handle_research,
+    "run_agent:forecast": handle_forecast,
+    "run_agent:challenge": handle_challenge,
     "ingest_document": handle_ingest_document,
     "resolve_check": handle_resolve_check,
     "snapshot_eod": handle_snapshot_eod,
@@ -75,6 +93,30 @@ def dispatch(job: Job) -> None:
     if handler is None:
         raise ValueError(f"unknown job_type: {job.job_type}")
     handler(job.payload)
+
+
+HEARTBEAT_INTERVAL_S = 300
+
+
+def dispatch_with_heartbeat(job: Job) -> None:
+    """Run a job while refreshing its lock, so handlers that legitimately
+    run long (batch-mode LLM calls) outlive the 15-minute stale-lock reaper."""
+    stop = threading.Event()
+
+    def beat() -> None:
+        while not stop.wait(HEARTBEAT_INTERVAL_S):
+            try:
+                heartbeat(job.id)
+            except Exception:
+                LOG.exception("heartbeat failed id=%s", job.id)
+
+    thread = threading.Thread(target=beat, name=f"heartbeat-{job.id}", daemon=True)
+    thread.start()
+    try:
+        dispatch(job)
+    finally:
+        stop.set()
+        thread.join(timeout=1)
 
 
 def run_forever(worker_id: str | None = None) -> None:
@@ -93,7 +135,7 @@ def run_forever(worker_id: str | None = None) -> None:
             time.sleep(2)
             continue
         try:
-            dispatch(job)
+            dispatch_with_heartbeat(job)
         except Exception as exc:
             LOG.exception("job failed id=%s type=%s", job.id, job.job_type)
             fail(job.id, str(exc))

@@ -10,7 +10,6 @@ from config.settings import get_settings
 from desk.db.pool import connection
 from desk.ingest._ratelimit import edgar_bucket
 from desk.ledger.documents import store_document
-from desk.pipeline.queue import enqueue
 
 LOG = logging.getLogger(__name__)
 SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik}.json"
@@ -67,7 +66,9 @@ def poll_entity(client: httpx.Client, conn, entity_id: str, cik: str) -> None:
         for filename in primary_and_exhibits(client, cik, accession_no, filing):
             url = archive_url(cik, accession_no, filename)
             raw = edgar_get_bytes(client, url)
-            document_id = store_document(
+            # store_document enqueues parse_document; the parse handler
+            # chains triage once parsed_text exists (orchestrator).
+            store_document(
                 source_type="edgar_filing",
                 source_url=url,
                 raw=raw,
@@ -79,10 +80,6 @@ def poll_entity(client: httpx.Client, conn, entity_id: str, cik: str) -> None:
                     "primary_document": filing.get("primaryDocument"),
                     "filename": filename,
                 },
-            )
-            enqueue(
-                "run_agent:triage",
-                {"agent": "triage", "case_id": None, "input": {"document_id": document_id}},
             )
 
 

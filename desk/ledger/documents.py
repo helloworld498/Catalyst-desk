@@ -33,20 +33,17 @@ def store_document(
     retrieved_time = utcnow()
 
     with connection() as conn, conn.transaction():
-        existing = conn.execute(
-            "SELECT id FROM documents WHERE content_sha256 = %s",
-            (digest,),
-        ).fetchone()
-        if existing:
-            return existing["id"]
-
         document_id = new_id()
-        conn.execute(
+        # ON CONFLICT DO NOTHING makes concurrent ingestion of identical
+        # content race-free: exactly one insert wins; losers re-select.
+        inserted = conn.execute(
             """
                 INSERT INTO documents (
                   id, entity_id, source_type, source_url, publisher_time,
                   retrieved_time, content_sha256, raw_bytes, meta
                 ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (content_sha256) DO NOTHING
+                RETURNING id
                 """,
             (
                 document_id,
@@ -59,7 +56,14 @@ def store_document(
                 raw,
                 jsonb(meta),
             ),
-        )
+        ).fetchone()
+        if inserted is None:
+            existing = conn.execute(
+                "SELECT id FROM documents WHERE content_sha256 = %s",
+                (digest,),
+            ).fetchone()
+            return existing["id"]
+
         enqueue("parse_document", {"document_id": document_id}, conn=conn)
         return document_id
 

@@ -81,6 +81,16 @@ def claim(worker_id: str) -> Job | None:
         return None if row is None else _job_from_row(row)
 
 
+def heartbeat(job_id: str) -> None:
+    """Refresh a running job's lock so long handlers (e.g. batch-mode LLM
+    calls) are not reaped as stale."""
+    with connection() as conn, conn.transaction():
+        conn.execute(
+            "UPDATE jobs SET locked_at = now() WHERE id = %s AND state = 'running'",
+            (job_id,),
+        )
+
+
 def complete(job_id: str) -> None:
     with connection() as conn, conn.transaction():
         conn.execute(

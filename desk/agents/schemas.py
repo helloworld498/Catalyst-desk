@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class AgentInput(BaseModel):
@@ -52,6 +52,13 @@ class ForecastContractDraft(BaseModel):
     resolution_criteria: str = Field(max_length=500)
     resolution_source: str = Field(max_length=200)
     deadline: datetime
+
+    @field_validator("deadline")
+    @classmethod
+    def deadline_utc(cls, value: datetime) -> datetime:
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
 
 
 class ForecastOutput(BaseModel):

@@ -1,0 +1,433 @@
+"""Deterministic glue between agent outputs and the case state machine.
+
+Per AGENTS.md: orchestration is plain Python driven by the Postgres job
+queue — never an LLM. Every handler here is idempotent against the queue's
+at-least-once delivery: each one checks the case's current state before
+acting, so a redelivered job is a no-op instead of a duplicate.
+
+Flow: document parsed -> triage -> (material) create case TRIGGERED ->
+TRIAGED -> research (RESEARCHING) -> forecast (FORECASTED, persists the
+contract + forecast rows) -> challenge (CHALLENGED -> IN_REVIEW) ->
+human review via the API (ACTIVE / REJECTED).
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import UTC, datetime
+from typing import Any
+
+from psycopg import Connection
+
+from desk.agents.runner import run_agent
+from desk.agents.schemas import AgentInput, CaseTrigger, CounterThesis, ForecastOutput
+from desk.db.json import jsonb
+from desk.db.pool import connection
+from desk.ids import new_id
+from desk.pipeline.queue import enqueue
+from desk.pipeline.states import State, create_case, transition
+
+LOG = logging.getLogger(__name__)
+
+# Version stamped on forecast_contracts / forecasts rows written by this code.
+CONTRACT_SCHEMA_VERSION = "v1"
+
+# Document types that should open a triage pass once parsed.
+TRIAGE_SOURCE_TYPES = {"edgar_filing", "press_release", "transcript", "news"}
+EVIDENCE_DOC_LIMIT = 3
+EVIDENCE_CHARS_PER_DOC = 12000
+
+
+def _db_now(conn: Connection) -> datetime:
+    """Live handlers take as_of from the DB clock — the same authority that
+    stamps knowledge_time — so a row written a moment ago can never be
+    invisible to its own follow-up job due to app/DB clock skew."""
+    return conn.execute("SELECT now() AS now").fetchone()["now"]
+
+
+# ---------------------------------------------------------------- triage
+
+
+def maybe_enqueue_triage(document_id: str) -> str | None:
+    """Enqueue a triage pass for a freshly parsed document (idempotent)."""
+    with connection() as conn, conn.transaction():
+        row = conn.execute(
+            "SELECT source_type, parsed_text FROM documents WHERE id = %s",
+            (document_id,),
+        ).fetchone()
+        if row is None or row["source_type"] not in TRIAGE_SOURCE_TYPES:
+            return None
+        if row["parsed_text"] is None:
+            return None
+        existing = conn.execute(
+            """
+            SELECT 1 FROM jobs
+            WHERE job_type = 'run_agent:triage'
+              AND payload->'input'->>'document_id' = %s
+            LIMIT 1
+            """,
+            (document_id,),
+        ).fetchone()
+        if existing is not None:
+            return None
+        return enqueue(
+            "run_agent:triage",
+            {"agent": "triage", "case_id": None, "input": {"document_id": document_id}},
+            conn=conn,
+        )
+
+
+def handle_triage(payload: dict[str, Any]) -> None:
+    input_data = dict(payload.get("input", {}))
+    document_id = input_data.get("document_id")
+
+    with connection() as conn:
+        as_of = _db_now(conn)
+        if document_id is not None:
+            already = conn.execute(
+                "SELECT 1 FROM cases WHERE trigger_document_id = %s LIMIT 1",
+                (document_id,),
+            ).fetchone()
+            if already is not None:
+                LOG.info("triage skipped, case exists document_id=%s", document_id)
+                return
+            row = conn.execute(
+                """
+                SELECT parsed_text FROM documents
+                WHERE id = %s AND knowledge_time <= %s
+                """,
+                (document_id, as_of),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"document not found: {document_id}")
+            if row["parsed_text"] is None:
+                raise RuntimeError(f"document not parsed yet: {document_id}")
+            input_data["EVIDENCE"] = build_document_evidence(conn, [document_id], as_of)
+
+    output, _call_id = run_agent("triage", None, AgentInput.model_validate(input_data))
+    assert isinstance(output, CaseTrigger)
+    if not output.material:
+        LOG.info("triage not material document_id=%s", document_id)
+        return
+
+    with connection() as conn, conn.transaction():
+        for entity_id in output.entity_ids:
+            case_id = create_case(
+                entity_id=entity_id,
+                category=output.category,
+                trigger_document_id=document_id,
+                conn=conn,
+            )
+            conn.execute(
+                """
+                INSERT INTO case_events (id, case_id, event_type, actor, payload)
+                VALUES (%s, %s, 'agent_output', 'triage', %s)
+                """,
+                (new_id(), case_id, jsonb(output.model_dump(mode="json"))),
+            )
+            transition(case_id, State.TRIAGED, "agent:triage", conn=conn)
+            enqueue("run_agent:research", {"case_id": case_id}, conn=conn)
+            LOG.info("case opened case_id=%s entity_id=%s", case_id, entity_id)
+
+
+# ---------------------------------------------------------------- research
+
+
+def handle_research(payload: dict[str, Any]) -> None:
+    case_id = payload["case_id"]
+
+    with connection() as conn:
+        as_of = _db_now(conn)
+        case = _case(conn, case_id)
+        state = State(case["state"])
+        if state not in {State.TRIAGED, State.RESEARCHING}:
+            LOG.info("research skipped case_id=%s state=%s", case_id, state)
+            return
+        document_ids = _case_document_ids(conn, case, as_of)
+        evidence = build_document_evidence(conn, document_ids, as_of)
+        context = market_context(conn, case["entity_id"], as_of)
+
+    if state == State.TRIAGED:
+        transition(case_id, State.RESEARCHING, "system")
+
+    input_obj = AgentInput.model_validate(
+        {
+            "case_id": case_id,
+            "entity_id": case["entity_id"],
+            "category": case["category"],
+            "market_context": context,
+            "EVIDENCE": evidence,
+        }
+    )
+    run_agent("research", case_id, input_obj)
+    enqueue("run_agent:forecast", {"case_id": case_id})
+
+
+# ---------------------------------------------------------------- forecast
+
+
+def handle_forecast(payload: dict[str, Any]) -> None:
+    case_id = payload["case_id"]
+
+    with connection() as conn:
+        as_of = _db_now(conn)
+        case = _case(conn, case_id)
+        state = State(case["state"])
+        if state != State.RESEARCHING:
+            LOG.info("forecast skipped case_id=%s state=%s", case_id, state)
+            return
+        research = _latest_agent_output(conn, case_id, "research")
+        document_ids = _case_document_ids(conn, case, as_of)
+        evidence = build_document_evidence(conn, document_ids, as_of)
+        context = market_context(conn, case["entity_id"], as_of)
+
+    input_obj = AgentInput.model_validate(
+        {
+            "case_id": case_id,
+            "entity_id": case["entity_id"],
+            "category": case["category"],
+            "research": research,
+            "market_context": context,
+            "now_utc": as_of.isoformat(),
+            "EVIDENCE": evidence,
+        }
+    )
+    output, call_id = run_agent("forecast", case_id, input_obj)
+    assert isinstance(output, ForecastOutput)
+
+    with connection() as conn, conn.transaction():
+        contract_id = new_id()
+        conn.execute(
+            """
+            INSERT INTO forecast_contracts (
+              id, case_id, question, resolution_criteria, resolution_source,
+              deadline, created_from_agent_call, schema_version
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                contract_id,
+                case_id,
+                output.contract.question,
+                output.contract.resolution_criteria,
+                output.contract.resolution_source,
+                output.contract.deadline,
+                call_id,
+                CONTRACT_SCHEMA_VERSION,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO forecasts (
+              id, contract_id, probability, abstained, abstain_reason,
+              scenario_json, evidence_document_ids, agent_call_id, schema_version
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                new_id(),
+                contract_id,
+                output.probability,
+                output.abstained,
+                output.abstain_reason,
+                jsonb(output.scenarios) if output.scenarios else None,
+                output.evidence_document_ids,
+                call_id,
+                CONTRACT_SCHEMA_VERSION,
+            ),
+        )
+        # Transition inside the same transaction: a redelivered job sees
+        # FORECASTED at the top of this handler and becomes a no-op.
+        transition(case_id, State.FORECASTED, "agent:forecast", conn=conn)
+        enqueue("run_agent:challenge", {"case_id": case_id}, conn=conn)
+
+
+# ---------------------------------------------------------------- challenge
+
+
+def handle_challenge(payload: dict[str, Any]) -> None:
+    case_id = payload["case_id"]
+
+    with connection() as conn:
+        as_of = _db_now(conn)
+        case = _case(conn, case_id)
+        state = State(case["state"])
+        if state == State.CHALLENGED:
+            # Redelivery after a crash between the two transitions below.
+            transition(case_id, State.IN_REVIEW, "system")
+            return
+        if state != State.FORECASTED:
+            LOG.info("challenge skipped case_id=%s state=%s", case_id, state)
+            return
+        contract = conn.execute(
+            """
+            SELECT id, question, resolution_criteria, resolution_source, deadline
+            FROM forecast_contracts
+            WHERE case_id = %s AND knowledge_time <= %s
+            ORDER BY knowledge_time DESC
+            LIMIT 1
+            """,
+            (case_id, as_of),
+        ).fetchone()
+        forecast = None
+        if contract is not None:
+            forecast = conn.execute(
+                """
+                SELECT probability, abstained, abstain_reason
+                FROM forecasts
+                WHERE contract_id = %s AND knowledge_time <= %s
+                ORDER BY knowledge_time DESC
+                LIMIT 1
+                """,
+                (contract["id"], as_of),
+            ).fetchone()
+        research = _latest_agent_output(conn, case_id, "research")
+        document_ids = _case_document_ids(conn, case, as_of)
+        evidence = build_document_evidence(conn, document_ids, as_of)
+
+    input_obj = AgentInput.model_validate(
+        {
+            "case_id": case_id,
+            "entity_id": case["entity_id"],
+            "category": case["category"],
+            "contract": _plain(dict(contract)) if contract is not None else None,
+            "forecast": _plain(dict(forecast)) if forecast is not None else None,
+            "research": research,
+            "EVIDENCE": evidence,
+        }
+    )
+    output, _call_id = run_agent("challenge", case_id, input_obj)
+    assert isinstance(output, CounterThesis)
+
+    transition(case_id, State.CHALLENGED, "agent:challenge")
+    transition(case_id, State.IN_REVIEW, "system")
+
+
+# ---------------------------------------------------------------- helpers
+
+
+def _case(conn: Connection, case_id: str) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM cases WHERE id = %s", (case_id,)).fetchone()
+    if row is None:
+        raise ValueError(f"case not found: {case_id}")
+    return dict(row)
+
+
+def _latest_agent_output(conn: Connection, case_id: str, agent: str) -> dict[str, Any]:
+    row = conn.execute(
+        """
+        SELECT output_json FROM agent_calls
+        WHERE case_id = %s AND agent = %s AND valid
+        ORDER BY knowledge_time DESC
+        LIMIT 1
+        """,
+        (case_id, agent),
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"no valid {agent} output for case: {case_id}")
+    return row["output_json"]
+
+
+def _case_document_ids(
+    conn: Connection,
+    case: dict[str, Any],
+    as_of: datetime,
+) -> list[str]:
+    ids: list[str] = []
+    if case.get("trigger_document_id"):
+        ids.append(case["trigger_document_id"])
+    if case.get("entity_id"):
+        rows = conn.execute(
+            """
+            SELECT id FROM documents
+            WHERE entity_id = %s
+              AND parsed_text IS NOT NULL
+              AND knowledge_time <= %s
+            ORDER BY COALESCE(publisher_time, retrieved_time) DESC
+            LIMIT %s
+            """,
+            (case["entity_id"], as_of, EVIDENCE_DOC_LIMIT),
+        ).fetchall()
+        ids.extend(row["id"] for row in rows)
+    return list(dict.fromkeys(ids))
+
+
+def build_document_evidence(
+    conn: Connection,
+    document_ids: list[str],
+    as_of: datetime,
+) -> str:
+    blocks: list[str] = []
+    for document_id in document_ids:
+        row = conn.execute(
+            """
+            SELECT parsed_text FROM documents
+            WHERE id = %s AND knowledge_time <= %s
+            """,
+            (document_id, as_of),
+        ).fetchone()
+        if row is None or row["parsed_text"] is None:
+            continue
+        text = row["parsed_text"][:EVIDENCE_CHARS_PER_DOC]
+        blocks.append(f"[document_id={document_id}]\n{text}")
+    return "\n\n".join(blocks)
+
+
+def market_context(
+    conn: Connection,
+    entity_id: str | None,
+    as_of: datetime,
+) -> dict[str, Any]:
+    if entity_id is None:
+        return {}
+    price = conn.execute(
+        """
+        SELECT trading_date, close, vwap
+        FROM price_snapshots
+        WHERE entity_id = %s AND knowledge_time <= %s
+        ORDER BY trading_date DESC, knowledge_time DESC
+        LIMIT 1
+        """,
+        (entity_id, as_of),
+    ).fetchone()
+    options = conn.execute(
+        """
+        SELECT trading_date, atm_iv_30d, implied_move_next_earnings, put_call_oi_ratio
+        FROM option_surface_snapshots
+        WHERE entity_id = %s AND knowledge_time <= %s
+        ORDER BY trading_date DESC, knowledge_time DESC
+        LIMIT 1
+        """,
+        (entity_id, as_of),
+    ).fetchone()
+    consensus = conn.execute(
+        """
+        SELECT DISTINCT ON (metric, fiscal_period)
+          metric, fiscal_period, mean, median, high, low, n_analysts
+        FROM consensus_snapshots
+        WHERE entity_id = %s AND knowledge_time <= %s
+        ORDER BY metric, fiscal_period, knowledge_time DESC
+        """,
+        (entity_id, as_of),
+    ).fetchall()
+    return {
+        "price": _plain(dict(price)) if price is not None else None,
+        "options": _plain(dict(options)) if options is not None else None,
+        "consensus": [_plain(dict(row)) for row in consensus],
+    }
+
+
+def _plain(value: Any) -> Any:
+    """Coerce DB row values (Decimal, date, datetime) to JSON primitives."""
+    if isinstance(value, dict):
+        return {key: _plain(child) for key, child in value.items()}
+    if isinstance(value, list):
+        return [_plain(child) for child in value]
+    if isinstance(value, bool) or value is None or isinstance(value, (int, float, str)):
+        return value
+    if isinstance(value, datetime):
+        return value.astimezone(UTC).isoformat()
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return str(value)

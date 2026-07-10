@@ -127,6 +127,7 @@ def record_resolution(
             transition(contract["case_id"], State.RESOLVED, resolved_by, conn=conn)
             state = State.RESOLVED
 
+        scored = False
         if not voided:
             forecast = conn.execute(
                 """
@@ -176,6 +177,13 @@ def record_resolution(
                 )
                 if state == State.RESOLVED:
                     transition(contract["case_id"], State.SCORED, "system", conn=conn)
+                    state = State.SCORED
+                    scored = True
+
+        # Close the case: SCORED -> CLOSED after scoring, RESOLVED -> CLOSED
+        # for voided contracts or abstained-only cases (nothing to score).
+        if (scored and state == State.SCORED) or (not scored and state == State.RESOLVED):
+            transition(contract["case_id"], State.CLOSED, "system", conn=conn)
         return resolution_id
 
 

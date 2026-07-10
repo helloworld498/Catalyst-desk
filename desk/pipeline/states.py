@@ -34,7 +34,9 @@ ALLOWED: dict[State, set[State]] = {
     State.IN_REVIEW: {State.ACTIVE, State.REJECTED},
     State.ACTIVE: {State.RESOLVING},
     State.RESOLVING: {State.RESOLVED},
-    State.RESOLVED: {State.SCORED},
+    # RESOLVED -> CLOSED covers voided contracts and abstained-only cases,
+    # which never produce a score.
+    State.RESOLVED: {State.SCORED, State.CLOSED},
     State.SCORED: {State.CLOSED},
     State.CLOSED: set(),
     State.REJECTED: set(),
@@ -115,6 +117,9 @@ def _create_case_locked(
     category_key = CATEGORY_IDS[category]
     today = utcnow().strftime("%Y%m%d")
     prefix = f"TMT-{today}-{category_key}-"
+    # Serialize concurrent creates for the same day/category so the
+    # count-based sequence number cannot collide (lock releases at commit).
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (prefix,))
     row = conn.execute(
         "SELECT count(*) AS n FROM cases WHERE id LIKE %s",
         (prefix + "%",),

@@ -1,5 +1,8 @@
+# batch: true routes the tier through the Message Batches API — a flat 50%
+# token discount at the cost of minutes of latency per call (fine for this
+# EOD pipeline). The worker heartbeats its lock, so long calls are safe.
 tiers:
-  fast:  {model: "<FAST_MODEL_ID>",  max_tokens: 2048}
-  mid:   {model: "<MID_MODEL_ID>",   max_tokens: 4096}
-  deep:  {model: "<DEEP_MODEL_ID>",  max_tokens: 8192}
+  fast:  {model: "claude-haiku-4-5", max_tokens: 2048, batch: false}
+  mid:   {model: "claude-sonnet-5",  max_tokens: 4096, batch: false}
+  deep:  {model: "claude-opus-4-8",  max_tokens: 8192, batch: false}
 agent_tiers: {triage: fast, research: mid, forecast: deep, challenge: mid}

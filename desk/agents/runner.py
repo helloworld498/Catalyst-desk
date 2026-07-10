@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import time
 from pathlib import Path
@@ -40,7 +41,7 @@ class AgentValidationError(ValueError):
     pass
 
 
-def run_agent(agent: str, case_id: str | None, input_obj: BaseModel) -> BaseModel:
+def run_agent(agent: str, case_id: str | None, input_obj: BaseModel) -> tuple[BaseModel, str]:
     if agent not in OUTPUT_MODELS:
         raise ValueError(f"unknown agent: {agent}")
     output_model = OUTPUT_MODELS[agent]
@@ -52,7 +53,7 @@ def run_agent(agent: str, case_id: str | None, input_obj: BaseModel) -> BaseMode
         attempt_prompt = prompt
         if retry_error is not None:
             attempt_prompt = prompt + "\n\nValidation errors from prior attempt:\n" + retry_error
-        output, error = _invoke_validate_log(
+        output, error, call_id = _invoke_validate_log(
             agent=agent,
             case_id=case_id,
             input_obj=input_obj,
@@ -60,6 +61,7 @@ def run_agent(agent: str, case_id: str | None, input_obj: BaseModel) -> BaseMode
             prompt_text=attempt_prompt,
             model_id=tier["model"],
             max_tokens=int(tier["max_tokens"]),
+            use_batch=bool(tier.get("batch", False)),
         )
         if output is not None:
             if case_id is not None:
@@ -71,13 +73,13 @@ def run_agent(agent: str, case_id: str | None, input_obj: BaseModel) -> BaseMode
                             """,
                         (new_id(), case_id, agent, jsonb(output.model_dump(mode="json"))),
                     )
-            return output
+            return output, call_id
         retry_error = error
 
     raise AgentValidationError(retry_error or "agent validation failed")
 
 
-def run_agent_from_payload(payload: dict[str, Any]) -> BaseModel:
+def run_agent_from_payload(payload: dict[str, Any]) -> tuple[BaseModel, str]:
     agent = payload["agent"]
     case_id = payload.get("case_id")
     input_obj = AgentInput.model_validate(payload.get("input", {}))
@@ -109,7 +111,8 @@ def _invoke_validate_log(
     prompt_text: str,
     model_id: str,
     max_tokens: int,
-) -> tuple[BaseModel | None, str | None]:
+    use_batch: bool = False,
+) -> tuple[BaseModel | None, str | None, str]:
     started = time.monotonic()
     text: str | None = None
     output_json: dict[str, Any] | None = None
@@ -118,7 +121,8 @@ def _invoke_validate_log(
     output_tokens: int | None = None
 
     try:
-        text, input_tokens, output_tokens = call_anthropic(prompt_text, model_id, max_tokens)
+        call = call_anthropic_batch if use_batch else call_anthropic
+        text, input_tokens, output_tokens = call(prompt_text, model_id, max_tokens)
         output = output_model.model_validate_json(text)
         referential_checks(output)
         output_json = output.model_dump(mode="json")
@@ -134,6 +138,7 @@ def _invoke_validate_log(
                 output_json = None
 
     latency_ms = int((time.monotonic() - started) * 1000)
+    call_id = new_id()
     with connection() as conn, conn.transaction():
         conn.execute(
             """
@@ -144,7 +149,7 @@ def _invoke_validate_log(
                 ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
             (
-                new_id(),
+                call_id,
                 case_id,
                 agent,
                 model_id,
@@ -159,7 +164,7 @@ def _invoke_validate_log(
                 latency_ms,
             ),
         )
-    return output, error
+    return output, error, call_id
 
 
 def call_anthropic(
@@ -169,10 +174,11 @@ def call_anthropic(
 ) -> tuple[str, int | None, int | None]:
     settings = get_settings()
     client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
+    # No sampling params: temperature/top_p/top_k are rejected (400) on
+    # current Claude models (Opus 4.8 / Sonnet 5 / Haiku 4.5 family).
     response = client.messages.create(
         model=model_id,
         max_tokens=max_tokens,
-        temperature=0,
         messages=[{"role": "user", "content": prompt_text + "\n\nReturn JSON only."}],
     )
     text_parts = [
@@ -183,6 +189,64 @@ def call_anthropic(
     input_tokens = getattr(usage, "input_tokens", None)
     output_tokens = getattr(usage, "output_tokens", None)
     return text, input_tokens, output_tokens
+
+
+BATCH_POLL_INTERVAL_S = 15
+BATCH_TIMEOUT_S = 3600
+
+
+def call_anthropic_batch(
+    prompt_text: str,
+    model_id: str,
+    max_tokens: int,
+) -> tuple[str, int | None, int | None]:
+    """Same call via the Message Batches API: 50% cheaper, minutes of latency.
+
+    All agent work here is EOD and non-interactive, so trading latency for
+    a flat 50% token discount is free money. Enable per tier with
+    `batch: true` in config/models.yaml.
+    """
+    settings = get_settings()
+    client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
+    batch = client.messages.batches.create(
+        requests=[
+            {
+                "custom_id": "call",
+                "params": {
+                    "model": model_id,
+                    "max_tokens": max_tokens,
+                    "messages": [
+                        {"role": "user", "content": prompt_text + "\n\nReturn JSON only."}
+                    ],
+                },
+            }
+        ]
+    )
+    deadline = time.monotonic() + BATCH_TIMEOUT_S
+    while True:
+        batch = client.messages.batches.retrieve(batch.id)
+        if batch.processing_status == "ended":
+            break
+        if time.monotonic() > deadline:
+            with contextlib.suppress(anthropic.APIError):
+                client.messages.batches.cancel(batch.id)
+            raise TimeoutError(f"batch did not complete in {BATCH_TIMEOUT_S}s: {batch.id}")
+        time.sleep(BATCH_POLL_INTERVAL_S)
+
+    for result in client.messages.batches.results(batch.id):
+        if result.result.type != "succeeded":
+            raise RuntimeError(f"batch request {result.result.type}: {batch.id}")
+        message = result.result.message
+        text_parts = [
+            block.text for block in message.content if getattr(block, "type", None) == "text"
+        ]
+        usage = getattr(message, "usage", None)
+        return (
+            "".join(text_parts).strip(),
+            getattr(usage, "input_tokens", None),
+            getattr(usage, "output_tokens", None),
+        )
+    raise RuntimeError(f"batch returned no results: {batch.id}")
 
 
 def referential_checks(output: BaseModel) -> None:
