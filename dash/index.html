@@ -1,10 +1,667 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="utf-8">
-    <title>Catalyst Desk</title>
-  </head>
-  <body>
-    <main id="app"></main>
-  </body>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Catalyst Desk</title>
+<style>
+  :root{
+    --page:#0d0d0d; --surface:#1a1a19; --ink:#ffffff; --ink2:#c3c2b7; --muted:#898781;
+    --grid:#2c2c2a; --baseline:#383835; --border:rgba(255,255,255,.10);
+    --s1:#3987e5; --s2:#199e70; --s3:#c98500; --s4:#e66767;
+    --good:#0ca30c; --critical:#d03b3b; --warning:#fab219;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--page);color:var(--ink);
+       font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:14px}
+  .px{font-family:"Courier New",monospace;letter-spacing:.5px}
+  header{display:flex;align-items:center;gap:16px;padding:10px 16px;
+         border-bottom:1px solid var(--grid);background:var(--surface)}
+  header h1{font-size:15px;margin:0;letter-spacing:2px}
+  header .tabs{display:flex;gap:4px}
+  header .tabs button{background:none;border:1px solid var(--baseline);color:var(--ink2);
+    padding:5px 14px;cursor:pointer;font-family:inherit;letter-spacing:1px}
+  header .tabs button.on{background:var(--s1);border-color:var(--s1);color:#fff}
+  header .right{margin-left:auto;display:flex;gap:10px;align-items:center;color:var(--muted);font-size:12px}
+  header .dot{width:8px;height:8px;border-radius:50%;background:var(--critical);display:inline-block}
+  header .dot.ok{background:var(--good)}
+  main{display:flex;height:calc(100vh - 49px)}
+  #officeWrap{flex:1;display:flex;flex-direction:column;min-width:0}
+  #officeCanvas{flex:1;width:100%;min-height:0;image-rendering:pixelated;background:#111}
+  #wire{height:26px;background:var(--surface);border-top:1px solid var(--grid);
+        overflow:hidden;white-space:nowrap;color:var(--ink2);font-size:12px;line-height:26px}
+  #wire span{display:inline-block;padding-right:60px}
+  #panel{width:0;transition:width .15s;overflow:hidden;background:var(--surface);
+         border-left:1px solid var(--grid)}
+  #panel.open{width:420px;overflow-y:auto}
+  #panel .inner{padding:14px;width:420px}
+  #panel h2{font-size:13px;letter-spacing:1.5px;margin:0 0 10px;color:var(--ink)}
+  #panel h3{font-size:12px;letter-spacing:1px;margin:14px 0 6px;color:var(--muted);text-transform:uppercase}
+  #panel .close{float:right;background:none;border:none;color:var(--muted);cursor:pointer;font-size:16px}
+  .kv{display:grid;grid-template-columns:130px 1fr;gap:3px 10px;font-size:12.5px}
+  .kv div:nth-child(odd){color:var(--muted)}
+  .badge{display:inline-block;padding:1px 8px;border-radius:3px;font-size:11px;letter-spacing:1px}
+  .badge.ok{background:rgba(12,163,12,.18);color:var(--good)}
+  .badge.bad{background:rgba(208,59,59,.18);color:#ff8a8a}
+  .claim{border:1px solid var(--grid);border-left:3px solid var(--s2);padding:7px 9px;
+         margin:6px 0;font-size:12.5px;background:rgba(255,255,255,.02)}
+  .claim .q{color:var(--ink2);font-style:italic;display:block;margin-top:4px}
+  .claim .src{color:var(--muted);font-size:11px;display:block;margin-top:3px}
+  .evt{padding:5px 0;border-bottom:1px solid var(--grid);font-size:12px}
+  .evt .t{color:var(--muted);font-size:11px}
+  .btnrow{display:flex;gap:8px;margin-top:10px}
+  .btn{flex:1;padding:8px;border:none;cursor:pointer;font-family:inherit;letter-spacing:1px;color:#fff}
+  .btn.approve{background:var(--good)} .btn.reject{background:var(--critical)}
+  .caseline{display:flex;justify-content:space-between;padding:6px 8px;margin:4px 0;
+            border:1px solid var(--grid);cursor:pointer;font-size:12.5px}
+  .caseline:hover{background:rgba(255,255,255,.04)}
+  #metrics{flex:1;overflow-y:auto;padding:18px;display:none}
+  .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px}
+  .tile{background:var(--surface);border:1px solid var(--border);padding:14px}
+  .tile .v{font-size:26px;font-weight:600}
+  .tile .l{color:var(--muted);font-size:12px;margin-top:2px}
+  .panelbox{background:var(--surface);border:1px solid var(--border);padding:16px;margin-top:14px}
+  .panelbox h3{margin:0 0 4px;font-size:13px}
+  .panelbox .sub{color:var(--muted);font-size:12px;margin-bottom:12px}
+  .bar{display:flex;align-items:center;gap:10px;margin:6px 0;font-size:12.5px}
+  .bar .lbl{width:110px;color:var(--ink2)} .bar .track{flex:1;height:14px;position:relative}
+  .bar .fill{height:14px;background:var(--s1);border-radius:0 4px 4px 0}
+  .bar .n{width:110px;color:var(--muted);font-variant-numeric:tabular-nums}
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  th{color:var(--muted);text-align:left;font-weight:500;padding:6px 8px;border-bottom:1px solid var(--baseline)}
+  td{padding:6px 8px;border-bottom:1px solid var(--grid);font-variant-numeric:tabular-nums}
+  #tip{position:fixed;pointer-events:none;background:#000;border:1px solid var(--baseline);
+       padding:5px 9px;font-size:12px;display:none;z-index:30;color:var(--ink2)}
+  #setup{position:fixed;inset:0;background:rgba(0,0,0,.82);display:flex;
+         align-items:center;justify-content:center;z-index:40}
+  #setup .card{background:var(--surface);border:1px solid var(--baseline);padding:26px;width:360px}
+  #setup input{width:100%;margin:6px 0 14px;padding:8px;background:#111;border:1px solid var(--baseline);
+               color:var(--ink);font-family:inherit}
+  #setup button{width:100%;padding:9px;background:var(--s1);border:none;color:#fff;
+                cursor:pointer;letter-spacing:1px}
+  #setup .err{color:#ff8a8a;font-size:12px;min-height:16px}
+</style>
+</head>
+<body>
+<header class="px">
+  <h1>CATALYST DESK</h1>
+  <div class="tabs">
+    <button id="tabOffice" class="on">OFFICE</button>
+    <button id="tabMetrics">METRICS</button>
+  </div>
+  <div class="right">
+    <span id="conn"><span class="dot"></span> connecting</span>
+    <span id="clock"></span>
+    <button id="gear" style="background:none;border:none;color:var(--muted);cursor:pointer">&#9881;</button>
+  </div>
+</header>
+<main>
+  <div id="officeWrap">
+    <canvas id="officeCanvas"></canvas>
+    <div id="wire" class="px"><span id="wireText"></span></div>
+  </div>
+  <div id="metrics"></div>
+  <div id="panel"><div class="inner" id="panelInner"></div></div>
+</main>
+<div id="tip"></div>
+<div id="setup" style="display:none">
+  <div class="card px">
+    <h2 style="margin-top:0;letter-spacing:2px">DESK ACCESS</h2>
+    <div class="err" id="setupErr"></div>
+    <label>API bearer token</label>
+    <input id="inToken" type="password" placeholder="API_BEARER_TOKEN">
+    <label>Your name (review actor)</label>
+    <input id="inName" placeholder="e.g. aaron">
+    <button id="setupGo">ENTER OFFICE</button>
+  </div>
+</div>
+
+<script>
+"use strict";
+/* ---------------------------------------------------------------- config */
+const AGENTS = ["triage","research","forecast","challenge"];
+const AGENT_META = {
+  triage:   {name:"TRIAGE",   role:"mailroom · haiku",          shirt:"#3987e5", hair:"#2c2c2a"},
+  research: {name:"RESEARCH", role:"analyst · sonnet",          shirt:"#199e70", hair:"#5a3d1e"},
+  forecast: {name:"FORECAST", role:"corner office · opus",      shirt:"#c98500", hair:"#8a8a8a"},
+  challenge:{name:"CHALLENGE",role:"devil's advocate · sonnet", shirt:"#e66767", hair:"#1e1e1e"},
+};
+const CAT_COLOR = {earnings:"#3987e5",guidance:"#199e70",regulatory:"#9085e9",
+                   product:"#c98500",supply_chain:"#d55181",dislocation:"#e66767"};
+const DESKS = {
+  triage:   {x:60,  y:190, w:150, h:96, label:"MAILROOM"},
+  research: {x:280, y:190, w:160, h:96, label:"RESEARCH"},
+  forecast: {x:700, y:96,  w:200, h:120, label:"FORECAST", office:true},
+  challenge:{x:520, y:330, w:160, h:96, label:"CHALLENGE"},
+};
+const REVIEW  = {x:760, y:360, w:170, h:110, label:"YOUR OFFICE"};
+const ARCHIVE = {x:40,  y:400, w:200, h:110, label:"ARCHIVE"};
+const BOARD   = {x:420, y:60,  w:180, h:70,  label:"ACTIVE BOOK"};
+const STATE_ANCHOR = {
+  TRIGGERED:"triage", TRIAGED:"triage", RESEARCHING:"research",
+  FORECASTED:"forecast", CHALLENGED:"challenge",
+  IN_REVIEW:"review", ACTIVE:"board",
+  RESOLVING:"archive", RESOLVED:"archive", SCORED:"archive",
+};
+
+/* ---------------------------------------------------------------- state */
+let token = localStorage.getItem("desk_token") || "";
+let reviewer = localStorage.getItem("desk_reviewer") || "";
+let status = null, events = [], metricsData = null;
+let folders = new Map();
+let panelMode = null;
+let connected = false;
+let tab = "office";
+
+/* ---------------------------------------------------------------- net */
+async function api(path, opts={}){
+  const r = await fetch(path, {...opts,
+    headers:{...(opts.headers||{}), "Authorization":"Bearer "+token}});
+  if(r.status===401||r.status===503){
+    showSetup(r.status===401?"bad token":"server has no API_BEARER_TOKEN configured");
+    throw new Error("auth");
+  }
+  if(!r.ok) throw new Error(path+" -> "+r.status);
+  return r.json();
+}
+async function pollStatus(){
+  if(!token) return;
+  try{
+    status = await api("/status");
+    connected = true; renderConn();
+    syncFolders();
+    if(panelMode && (panelMode.type==="desk"||panelMode.type==="tray"||panelMode.type==="archive"))
+      renderPanel();
+  }catch(e){ if(String(e.message)!=="auth"){connected=false;renderConn();} }
+}
+async function pollEvents(){
+  if(!token) return;
+  try{ events = await api("/events?limit=250"); renderWire(); }catch(e){}
+}
+async function pollMetrics(){
+  if(!token) return;
+  try{ metricsData = await api("/metrics"); if(tab==="metrics") renderMetrics(); }catch(e){}
+}
+
+/* ---------------------------------------------------------------- setup overlay */
+function showSetup(msg){
+  document.getElementById("setupErr").textContent = msg||"";
+  document.getElementById("inToken").value = token;
+  document.getElementById("inName").value = reviewer;
+  document.getElementById("setup").style.display = "flex";
+}
+document.getElementById("setupGo").onclick = ()=>{
+  token = document.getElementById("inToken").value.trim();
+  reviewer = document.getElementById("inName").value.trim() || "reviewer";
+  localStorage.setItem("desk_token", token);
+  localStorage.setItem("desk_reviewer", reviewer);
+  document.getElementById("setup").style.display = "none";
+  pollStatus(); pollEvents(); pollMetrics();
+};
+document.getElementById("gear").onclick = ()=>showSetup("");
+if(!token) showSetup("");
+
+/* ---------------------------------------------------------------- tabs */
+function setTab(t){
+  tab = t;
+  document.getElementById("tabOffice").classList.toggle("on", t==="office");
+  document.getElementById("tabMetrics").classList.toggle("on", t==="metrics");
+  document.getElementById("officeWrap").style.display = t==="office"?"flex":"none";
+  document.getElementById("metrics").style.display = t==="metrics"?"block":"none";
+  if(t==="metrics") pollMetrics();
+}
+document.getElementById("tabOffice").onclick = ()=>setTab("office");
+document.getElementById("tabMetrics").onclick = ()=>setTab("metrics");
+
+function renderConn(){
+  document.getElementById("conn").innerHTML =
+    `<span class="dot ${connected?"ok":""}"></span> ${connected?"live":"offline"}`;
+}
+setInterval(()=>{document.getElementById("clock").textContent =
+  new Date().toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"});},1000);
+
+/* ---------------------------------------------------------------- office canvas */
+const cv = document.getElementById("officeCanvas");
+const cx = cv.getContext("2d");
+const W=960, H=540;
+cv.width = W; cv.height = H;
+cx.imageSmoothingEnabled = false;
+
+function px(x,y,w,h,c){ cx.fillStyle=c; cx.fillRect(x|0,y|0,w,h); }
+function label(text,x,y,color){ cx.fillStyle=color||"#898781"; cx.font="9px monospace"; cx.fillText(text,x,y); }
+
+function drawPerson(x, y, meta, state, t){
+  const bob = state==="working" ? Math.sin(t/120)*1.5 : Math.sin(t/900)*0.6;
+  y += bob;
+  px(x+3,y-22,10,5,meta.hair);
+  px(x+3,y-18,10,8,"#e8b88a");
+  if(Math.floor(t/2600)%4!==0){ px(x+5,y-15,2,2,"#222"); px(x+9,y-15,2,2,"#222"); }
+  px(x+2,y-10,12,12,meta.shirt);
+  px(x+2,y+2,5,8,"#33333a"); px(x+9,y+2,5,8,"#33333a");
+  if(state==="working"){
+    const a = Math.sin(t/90)>0?1:0;
+    px(x-1,y-6+a,3,3,"#e8b88a"); px(x+14,y-6-a,3,3,"#e8b88a");
+    bubble(x+18,y-32,"…","#c3c2b7");
+  }
+  else if(state==="blocked") bubble(x+18,y-32,"?","#fab219");
+  else if(state==="error")   bubble(x+18,y-32,"!","#e66767");
+}
+function bubble(x,y,ch,color){
+  px(x,y,16,14,"#0b0b0b");
+  cx.strokeStyle=color; cx.strokeRect(x+.5,y+.5,16,14);
+  cx.fillStyle=color; cx.font="bold 10px monospace"; cx.fillText(ch,x+6,y+11);
+}
+function drawDesk(d){
+  if(d.office){ px(d.x-10,d.y-34,d.w+20,6,"#3a3a38"); px(d.x-10,d.y-34,6,d.h+50,"#3a3a38"); }
+  px(d.x,d.y+30,d.w,10,"#6b4b2a");
+  px(d.x+4,d.y+40,6,26,"#4c3016"); px(d.x+d.w-10,d.y+40,6,26,"#4c3016");
+  px(d.x+d.w-46,d.y+12,26,18,"#181c22");
+  px(d.x+d.w-44,d.y+14,22,13,"#26456e");
+  px(d.x+d.w-38,d.y+30,10,3,"#333");
+  label(d.label, d.x, d.y-6);
+}
+function drawFolder(f){
+  const c = f.case_ || {};
+  px(f.x, f.y-3, 7, 3, "#d8b64a");
+  px(f.x, f.y, 16, 11, "#d8b64a");
+  px(f.x, f.y+9, 16, 2, CAT_COLOR[c.category]||"#888");
+  if(f.hover){ cx.fillStyle="#fff"; cx.font="9px monospace";
+    cx.fillText((c.primary_ticker||c.id||"?"), f.x-2, f.y-8); }
+}
+function plant(x,y){ px(x+4,y+12,8,8,"#7a3b2e"); px(x,y,6,12,"#1f7a33");
+                     px(x+6,y-4,5,14,"#2a9c44"); px(x+11,y+2,5,10,"#1f7a33"); }
+function trayRect(){ return {x:REVIEW.x+100, y:REVIEW.y+44, w:56, h:40}; }
+function stageState(agent){
+  const s = status && status.stages[agent];
+  if(!s) return "idle";
+  if(s.dead) return "error";
+  if(s.running) return "working";
+  if(s.retrying) return "blocked";
+  return "idle";
+}
+function openByState(st){ return (status?status.open_cases:[]).filter(c=>c.state===st); }
+
+function drawScene(t){
+  cx.clearRect(0,0,W,H);
+  px(0,0,W,H,"#23211d");
+  for(let i=0;i<W;i+=48) px(i,0,1,H,"#26241f");
+  px(0,0,W,52,"#2e2c28");
+  px(60,8,90,36,"#101418"); px(64,12,82,28,"#1c3350");
+  cx.strokeStyle="#c3c2b7"; cx.beginPath(); cx.arc(220,26,12,0,7); cx.stroke();
+  const now=new Date(), a=(now.getHours()%12+now.getMinutes()/60)/12*Math.PI*2-Math.PI/2;
+  cx.beginPath(); cx.moveTo(220,26); cx.lineTo(220+Math.cos(a)*7,26+Math.sin(a)*7); cx.stroke();
+  px(BOARD.x,BOARD.y,BOARD.w,BOARD.h,"#5a4630"); px(BOARD.x+3,BOARD.y+3,BOARD.w-6,BOARD.h-6,"#7a6040");
+  label("ACTIVE BOOK",BOARD.x+4,BOARD.y-4);
+  px(330,60,26,34,"#444"); px(334,66,18,10,"#111"); px(338,84,10,8,"#c98500");
+  label("coffee",326,108);
+  plant(250,320); plant(920,300); plant(660,470); plant(30,120);
+  for(const ag of AGENTS){
+    const d=DESKS[ag];
+    drawDesk(d);
+    drawPerson(d.x+28, d.y+22, AGENT_META[ag], stageState(ag), t + ag.length*137);
+    const s = status && status.stages[ag];
+    if(s && (s.queued||s.dead)){
+      cx.fillStyle = s.dead ? "#e66767" : "#c3c2b7"; cx.font="9px monospace";
+      cx.fillText([s.queued?s.queued+" queued":null, s.dead?s.dead+" dead":null]
+        .filter(Boolean).join(" · "), d.x, d.y+56);
+    }
+  }
+  px(REVIEW.x-8,REVIEW.y-30,REVIEW.w+16,5,"#3a3a38");
+  drawDesk(REVIEW);
+  drawPerson(REVIEW.x+30, REVIEW.y+22, {shirt:"#52514e",hair:"#2c2018"},
+             openByState("IN_REVIEW").length?"blocked":"idle", t);
+  const tray = trayRect();
+  px(tray.x,tray.y,tray.w,tray.h,"#33312c");
+  cx.strokeStyle="#52514e"; cx.strokeRect(tray.x+.5,tray.y+.5,tray.w,tray.h);
+  label("IN REVIEW",tray.x,tray.y-4);
+  px(ARCHIVE.x,ARCHIVE.y,ARCHIVE.w,ARCHIVE.h,"#3c3a35");
+  px(ARCHIVE.x+4,ARCHIVE.y+6,ARCHIVE.w-8,26,"#4a4842");
+  px(ARCHIVE.x+4,ARCHIVE.y+38,ARCHIVE.w-8,26,"#4a4842");
+  px(ARCHIVE.x+4,ARCHIVE.y+70,ARCHIVE.w-8,26,"#4a4842");
+  label("ARCHIVE (graded)",ARCHIVE.x,ARCHIVE.y-4);
+  drawArchiveTabs();
+  const pq = status ? (status.parse_queue.queued+status.parse_queue.running) : 0;
+  for(let i=0;i<Math.min(pq,8);i++) px(DESKS.triage.x-26, DESKS.triage.y+30-i*5, 18, 4, "#e9e4d0");
+  if(pq) label(pq+" docs", DESKS.triage.x-34, DESKS.triage.y+46);
+  for(const f of folders.values()){
+    f.x += (f.tx-f.x)*0.12; f.y += (f.ty-f.y)*0.12;
+    drawFolder(f);
+  }
+}
+function anchorFor(c, idx){
+  const a = STATE_ANCHOR[c.state];
+  if(a==="review"){ const t=trayRect(); return {x:t.x+6, y:t.y+26-idx*5}; }
+  if(a==="board"){ return {x:BOARD.x+12+(idx%6)*28, y:BOARD.y+14+Math.floor(idx/6)*24}; }
+  if(a==="archive"){ return {x:ARCHIVE.x+150, y:ARCHIVE.y+14+(idx%10)*9}; }
+  const d = DESKS[a] || DESKS.triage;
+  return {x:d.x+8+(idx%4)*22, y:d.y+16-Math.floor(idx/4)*7};
+}
+function syncFolders(){
+  if(!status) return;
+  const seen = new Set();
+  const byAnchor = {};
+  for(const c of status.open_cases){
+    const key = STATE_ANCHOR[c.state]||"triage";
+    byAnchor[key] = byAnchor[key]||[];
+    const idx = byAnchor[key].length; byAnchor[key].push(c.id);
+    const p = anchorFor(c, idx);
+    let f = folders.get(c.id);
+    if(!f){ f = {x:DESKS.triage.x-30, y:DESKS.triage.y+20, tx:p.x, ty:p.y}; folders.set(c.id,f); }
+    f.tx=p.x; f.ty=p.y; f.case_=c; seen.add(c.id);
+  }
+  for(const id of [...folders.keys()]) if(!seen.has(id)) folders.delete(id);
+}
+function drawArchiveTabs(){
+  const closed = status ? status.closed_cases : [];
+  closed.slice(0,36).forEach((c,i)=>{
+    const col = i%12, row = Math.floor(i/12);
+    let color = "#6b6a64";
+    if(c.state==="CLOSED" && c.probability!=null && c.outcome!=null)
+      color = ((c.probability>0.5)===c.outcome) ? "#0ca30c" : "#d03b3b";
+    px(ARCHIVE.x+10+col*15, ARCHIVE.y+10+row*32, 10, 18, color);
+  });
+}
+let t0 = performance.now();
+(function loop(now){ if(tab==="office") drawScene(now-t0); requestAnimationFrame(loop); })(t0);
+
+/* ---------------------------------------------------------------- hit testing */
+cv.addEventListener("mousemove", e=>{
+  const p = canvasPoint(e);
+  let hoverAny=false;
+  for(const f of folders.values()){
+    f.hover = p.x>=f.x-4&&p.x<=f.x+20&&p.y>=f.y-10&&p.y<=f.y+14;
+    if(f.hover) hoverAny=true;
+  }
+  cv.style.cursor = hoverAny||hitDesk(p)||hitTray(p)||hitArchive(p) ? "pointer":"default";
+});
+cv.addEventListener("click", e=>{
+  const p = canvasPoint(e);
+  for(const [id,f] of folders){ if(f.hover){ openCasePanel(id); return; } }
+  if(hitTray(p)) { openTrayPanel(); return; }
+  if(hitArchive(p)) { openArchivePanel(); return; }
+  const d = hitDesk(p); if(d){ openDeskPanel(d); return; }
+  closePanel();
+});
+function canvasPoint(e){
+  const r = cv.getBoundingClientRect();
+  return {x:(e.clientX-r.left)*W/r.width, y:(e.clientY-r.top)*H/r.height};
+}
+function hitDesk(p){
+  for(const a of AGENTS){ const d=DESKS[a];
+    if(p.x>=d.x-10&&p.x<=d.x+d.w+10&&p.y>=d.y-34&&p.y<=d.y+d.h) return a; }
+  return null;
+}
+function hitTray(p){ const t=trayRect();
+  return p.x>=t.x&&p.x<=t.x+t.w&&p.y>=t.y-10&&p.y<=t.y+t.h; }
+function hitArchive(p){
+  return p.x>=ARCHIVE.x&&p.x<=ARCHIVE.x+ARCHIVE.w&&p.y>=ARCHIVE.y&&p.y<=ARCHIVE.y+ARCHIVE.h; }
+
+/* ---------------------------------------------------------------- side panel */
+const esc = s => String(s??"").replace(/[&<>"']/g, m =>
+  ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]));
+function closePanel(){ panelMode=null; document.getElementById("panel").classList.remove("open"); }
+function openPanel(html){
+  document.getElementById("panelInner").innerHTML =
+    `<button class="close" onclick="closePanel()">×</button>` + html;
+  document.getElementById("panel").classList.add("open");
+}
+function renderPanel(){
+  if(!panelMode) return;
+  if(panelMode.type==="desk") openDeskPanel(panelMode.key);
+  else if(panelMode.type==="tray") openTrayPanel();
+  else if(panelMode.type==="archive") openArchivePanel();
+}
+function fmtTs(ts){ return ts ? new Date(ts).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}) : "—"; }
+
+function openDeskPanel(agent){
+  panelMode = {type:"desk", key:agent};
+  const meta = AGENT_META[agent];
+  const s = status ? status.stages[agent] : null;
+  const lc = s && s.last_call;
+  const out = events.find(e=>e.event_type==="agent_output"&&e.actor===agent) || null;
+  let html = `<h2 class="px">${meta.name}</h2>
+    <div style="color:var(--muted);font-size:12px;margin-bottom:10px">${esc(meta.role)}</div>
+    <div class="kv">
+      <div>status</div><div>${s? (s.running?"working":(s.dead?"error":(s.retrying?"retrying":"idle"))) :"—"}</div>
+      <div>queue</div><div>${s?s.queued:"—"} waiting · ${s?s.dead:"—"} dead</div>
+    </div>`;
+  if(lc){
+    html += `<h3>last call</h3><div class="kv">
+      <div>case</div><div>${esc(lc.case_id||"(pre-case)")}</div>
+      <div>model</div><div>${esc(lc.model_id)}</div>
+      <div>result</div><div>${lc.valid?'<span class="badge ok">VALID</span>':'<span class="badge bad">REJECTED</span>'}</div>
+      <div>latency</div><div>${lc.latency_ms??"—"} ms</div>
+      <div>tokens</div><div>${lc.input_tokens??"—"} in / ${lc.output_tokens??"—"} out</div>
+      <div>when</div><div>${fmtTs(lc.knowledge_time)}</div>
+    </div>`;
+    if(!lc.valid && lc.error)
+      html += `<h3>rejection (guardrail)</h3><div class="claim" style="border-left-color:var(--critical)">${esc(lc.error).slice(0,600)}</div>`;
+  }
+  if(out) html += `<h3>latest decision record</h3>` + renderDecision(agent, out.payload) +
+    `<div style="color:var(--muted);font-size:11px;margin-top:6px">case ${esc(out.case_id)} · ${fmtTs(out.knowledge_time)} · replayable ledger object</div>`;
+  if(!lc && !out) html += `<div class="evt" style="margin-top:10px">No activity yet — waiting for documents.</div>`;
+  openPanel(html);
+}
+function renderDecision(agent, p){
+  if(!p) return "";
+  let h = "";
+  if(agent==="triage"){
+    h += `<div class="kv">
+      <div>material</div><div>${p.material?'<span class="badge ok">YES</span>':'<span class="badge bad">NO</span>'}</div>
+      <div>category</div><div>${esc(p.category)}</div>
+      <div>entities</div><div>${esc((p.entity_ids||[]).join(", ")||"—")}</div></div>
+      <div class="claim">${esc(p.summary)}<span class="q">${esc(p.materiality_rationale)}</span></div>`;
+  } else if(agent==="research"){
+    (p.claims||[]).forEach(c=>{
+      h += `<div class="claim">${esc(c.text)}<span class="q">“${esc(c.quote_span)}”</span>
+            <span class="src">↳ ${esc(c.document_id)} · quote verified against source</span></div>`;
+    });
+    if(p.consensus_context) h += `<div class="kv"><div>consensus</div><div>${esc(p.consensus_context)}</div></div>`;
+  } else if(agent==="forecast"){
+    const ct = p.contract||{};
+    h += `<div class="claim" style="border-left-color:var(--s3)"><b>${esc(ct.question)}</b>
+          <span class="q">${esc(ct.resolution_criteria)}</span>
+          <span class="src">deadline ${fmtTs(ct.deadline)} · source: ${esc(ct.resolution_source)}</span></div>`;
+    h += p.abstained
+      ? `<div class="kv"><div>decision</div><div><span class="badge bad">ABSTAINED</span> ${esc(p.abstain_reason)}</div></div>`
+      : `<div class="kv"><div>probability</div><div style="font-size:18px;font-weight:600">${Math.round(p.probability*100)}%</div></div>`;
+    if(p.scenarios && Object.keys(p.scenarios).length)
+      h += `<div class="kv">${Object.entries(p.scenarios).map(([k,v])=>
+        `<div>${esc(k)}</div><div>${Math.round(v*100)}%</div>`).join("")}</div>`;
+  } else if(agent==="challenge"){
+    (p.strongest_contrary_evidence||[]).forEach(c=>{
+      h += `<div class="claim" style="border-left-color:var(--s4)">${esc(c.text)}
+            <span class="q">“${esc(c.quote_span)}”</span><span class="src">↳ ${esc(c.document_id)}</span></div>`;
+    });
+    h += `<div class="kv"><div>verdict</div><div>${esc(p.verdict)}</div>
+      <div>flip condition</div><div>${esc(p.flip_condition)}</div>
+      <div>suggested Δp</div><div>${p.probability_adjustment_suggested??"—"}</div></div>`;
+  }
+  return h;
+}
+
+async function openCasePanel(caseId){
+  panelMode = {type:"case", key:caseId};
+  let d;
+  try{ d = await api("/cases/"+encodeURIComponent(caseId)); }catch(e){ return; }
+  const c = d.case;
+  let html = `<h2 class="px">${esc(c.id)}</h2>
+    <div class="kv">
+      <div>state</div><div><b>${esc(c.state)}</b></div>
+      <div>category</div><div>${esc(c.category)}</div>
+      <div>opened</div><div>${fmtTs(c.opened_at)}</div>
+    </div>`;
+  for(const ct of d.contracts||[]){
+    html += `<h3>contract</h3><div class="claim" style="border-left-color:var(--s3)">
+      <b>${esc(ct.question)}</b><span class="q">${esc(ct.resolution_criteria)}</span>
+      <span class="src">deadline ${fmtTs(ct.deadline)} · ${esc(ct.status)}</span></div>`;
+  }
+  for(const f of d.forecasts||[]){
+    html += f.abstained
+      ? `<div class="kv"><div>forecast</div><div><span class="badge bad">ABSTAINED</span> ${esc(f.abstain_reason||"")}</div></div>`
+      : `<div class="kv"><div>forecast</div><div style="font-size:18px;font-weight:600">${Math.round(f.probability*100)}%</div></div>`;
+  }
+  if(c.state==="IN_REVIEW") html += `<div class="btnrow">
+    <button class="btn approve" onclick="review('${esc(c.id)}',true)">APPROVE → ACTIVE</button>
+    <button class="btn reject" onclick="review('${esc(c.id)}',false)">REJECT</button></div>
+    <div style="color:var(--muted);font-size:11px;margin-top:4px">recorded as human:${esc(reviewer)}</div>`;
+  html += `<h3>event timeline</h3>`;
+  (d.events||[]).slice().reverse().slice(0,30).forEach(ev=>{
+    let line = ev.event_type;
+    if(ev.event_type==="state_change") line = `${ev.payload.from??"·"} → ${ev.payload.to}`;
+    if(ev.event_type==="agent_output") line = `${ev.actor} filed output`;
+    if(ev.event_type==="human_review") line = `${ev.actor}: ${ev.payload.approved?"APPROVED":"REJECTED"}`;
+    html += `<div class="evt">${esc(line)}<div class="t">${fmtTs(ev.knowledge_time)} · ${esc(ev.actor)}</div></div>`;
+  });
+  openPanel(html);
+}
+async function review(caseId, approved){
+  try{
+    await api("/cases/"+encodeURIComponent(caseId)+"/review", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({approved, actor:"human:"+(reviewer||"reviewer")})});
+    await pollStatus(); openCasePanel(caseId);
+  }catch(e){ alert("review failed: "+e.message); }
+}
+window.review = review; window.closePanel = closePanel; window.openCasePanel = openCasePanel;
+
+function openTrayPanel(){
+  panelMode = {type:"tray"};
+  const pend = openByState("IN_REVIEW");
+  let html = `<h2 class="px">REVIEW QUEUE</h2>
+    <div style="color:var(--muted);font-size:12px;margin-bottom:8px">${pend.length} case(s) awaiting your adjudication</div>`;
+  if(!pend.length) html += `<div class="evt">Nothing pending. The desk works while you don't.</div>`;
+  pend.forEach(c=>{ html += `<div class="caseline" onclick="openCasePanel('${esc(c.id)}')">
+      <span>${esc(c.primary_ticker||"?")} · ${esc(c.category)}</span><span>${esc(c.id)}</span></div>`; });
+  openPanel(html);
+}
+function openArchivePanel(){
+  panelMode = {type:"archive"};
+  const closed = status ? status.closed_cases : [];
+  let right=0, wrong=0;
+  closed.forEach(c=>{ if(c.probability!=null&&c.outcome!=null)
+    ((c.probability>0.5)===c.outcome) ? right++ : wrong++; });
+  let html = `<h2 class="px">ARCHIVE</h2>
+    <div class="kv"><div>graded right</div><div style="color:var(--good)">${right}</div>
+    <div>graded wrong</div><div style="color:#ff8a8a">${wrong}</div></div><h3>recent</h3>`;
+  if(!closed.length) html += `<div class="evt">Nothing graded yet — the wall fills itself.</div>`;
+  closed.forEach(c=>{
+    let tag = "—";
+    if(c.probability!=null&&c.outcome!=null)
+      tag = ((c.probability>0.5)===c.outcome)
+        ? `<span class="badge ok">RIGHT</span>` : `<span class="badge bad">WRONG</span>`;
+    else if(c.state==="REJECTED") tag = `<span class="badge" style="background:#333;color:var(--muted)">REJECTED</span>`;
+    html += `<div class="caseline" onclick="openCasePanel('${esc(c.id)}')">
+      <span>${esc(c.primary_ticker||"?")} · ${esc(c.category)}</span><span>${tag}</span></div>`;
+  });
+  openPanel(html);
+}
+
+/* ---------------------------------------------------------------- wire ticker */
+let wireOffset = 0;
+function renderWire(){
+  const parts = events.slice(0,25).map(e=>{
+    if(e.event_type==="state_change") return `${e.case_id}: ${e.payload.from??"·"}→${e.payload.to}`;
+    if(e.event_type==="agent_output") return `${e.case_id}: ${e.actor} filed`;
+    if(e.event_type==="human_review") return `${e.case_id}: ${e.payload.approved?"approved":"rejected"} by ${e.actor}`;
+    if(e.event_type==="resolution") return `${e.case_id}: resolved`;
+    if(e.event_type==="score") return `${e.case_id}: scored`;
+    if(e.event_type==="resolution_due") return `${e.case_id}: resolution due`;
+    return `${e.case_id}: ${e.event_type}`;
+  });
+  document.getElementById("wireText").textContent =
+    parts.length ? " ⬥ " + parts.join("  ⬥  ") : " — wire quiet — waiting for documents —";
+}
+
+/* ---------------------------------------------------------------- metrics tab */
+const fmt = (v,d=2) => v==null ? "—" : Number(v).toFixed(d);
+function tile(v,l){ return `<div class="tile"><div class="v">${v}</div><div class="l">${l}</div></div>`; }
+function renderMetrics(){
+  const m = metricsData; if(!m) return;
+  const el = document.getElementById("metrics");
+  const led = m.ledger||{};
+  el.innerHTML = `
+    <div class="tiles">
+      ${tile(led.ledger_days!=null?Math.floor(led.ledger_days):"—","days of ledger history")}
+      ${tile(led.documents??"—","documents ingested")}
+      ${tile(led.cases??"—","cases opened")}
+      ${tile(m.scores.graded??0,"graded forecasts")}
+      ${tile(fmt(m.scores.mean_brier),"mean Brier (lower = better)")}
+      ${tile(m.forecasts.abstention_rate!=null?Math.round(m.forecasts.abstention_rate*100)+"%":"—","abstention rate")}
+      ${tile(led.open_contracts??"—","open contracts")}
+      ${tile(led.agent_calls??"—","agent calls logged")}
+    </div>
+    <div class="panelbox">
+      <h3>Calibration</h3>
+      <div class="sub">Forecast probability vs. realized event rate · ${m.calibration.pairs} resolved forecasts · perfect calibration lies on the diagonal</div>
+      <canvas id="calib" width="520" height="320" style="max-width:100%"></canvas>
+    </div>
+    <div class="panelbox">
+      <h3>Contracts by category</h3><div class="sub">Where the catalysts come from</div>
+      ${catBars(m.by_category||[])}
+    </div>
+    <div class="panelbox">
+      <h3>Agent operations</h3><div class="sub">Validity is the guardrail pass-rate, not accuracy</div>
+      <table><tr><th>agent</th><th>model</th><th>calls</th><th>valid</th><th>avg latency</th><th>tokens in / out</th></tr>
+      ${(m.agents||[]).map(a=>`<tr><td>${esc(a.agent)}</td><td>${esc(a.model_id)}</td>
+        <td>${a.calls}</td><td>${a.calls?Math.round(a.valid_calls/a.calls*100):0}%</td>
+        <td>${a.avg_latency_ms!=null?Math.round(a.avg_latency_ms)+" ms":"—"}</td>
+        <td>${a.input_tokens} / ${a.output_tokens}</td></tr>`).join("")}
+      </table>
+    </div>`;
+  drawCalibration(m.calibration.bins);
+}
+function catBars(rows){
+  const max = Math.max(1, ...rows.map(r=>r.contracts));
+  return rows.map(r=>`<div class="bar"><div class="lbl">${esc(r.category)}</div>
+    <div class="track"><div class="fill" style="width:${r.contracts/max*100}%"></div></div>
+    <div class="n">${r.contracts} · ${r.graded} graded</div></div>`).join("")
+    || `<div class="sub">no contracts yet</div>`;
+}
+let calibPts = [];
+function drawCalibration(bins){
+  const c = document.getElementById("calib"); if(!c) return;
+  const g = c.getContext("2d");
+  const P = 42, w = c.width-P*2, h = c.height-P*2;
+  const X = p => P + p*w, Y = p => P + (1-p)*h;
+  g.clearRect(0,0,c.width,c.height);
+  g.strokeStyle="#2c2c2a";
+  for(let i=0;i<=4;i++){ const p=i/4;
+    g.beginPath(); g.moveTo(X(0),Y(p)); g.lineTo(X(1),Y(p)); g.stroke();
+    g.fillStyle="#898781"; g.font="11px system-ui";
+    g.fillText(Math.round(p*100)+"%", 8, Y(p)+4);
+    g.fillText(Math.round(p*100)+"%", X(p)-10, c.height-8);
+  }
+  g.strokeStyle="#383835"; g.setLineDash([4,4]);
+  g.beginPath(); g.moveTo(X(0),Y(0)); g.lineTo(X(1),Y(1)); g.stroke(); g.setLineDash([]);
+  const pts = (bins||[]).filter(b=>b.count>0);
+  calibPts = [];
+  g.fillStyle="#3987e5"; g.strokeStyle="#1a1a19"; g.lineWidth=2;
+  for(const b of pts){
+    const r = Math.min(14, 5+Math.sqrt(b.count)*2);
+    const x = X(b.mean_probability), y = Y(b.event_rate);
+    g.beginPath(); g.arc(x,y,r,0,7); g.fill(); g.stroke();
+    calibPts.push({x,y,r,b});
+  }
+  if(!pts.length){ g.fillStyle="#898781"; g.font="13px system-ui";
+    g.fillText("No resolved forecasts yet — the diagonal awaits.", P+40, P+h/2); }
+  c.onmousemove = e=>{
+    const rc = c.getBoundingClientRect();
+    const mx=(e.clientX-rc.left)*(c.width/rc.width), my=(e.clientY-rc.top)*(c.height/rc.height);
+    const hit = calibPts.find(p=>(p.x-mx)**2+(p.y-my)**2 <= (p.r+4)**2);
+    const tip = document.getElementById("tip");
+    if(hit){ tip.style.display="block"; tip.style.left=(e.clientX+12)+"px"; tip.style.top=(e.clientY+12)+"px";
+      tip.textContent=`forecast ~${Math.round(hit.b.mean_probability*100)}% → happened ${Math.round(hit.b.event_rate*100)}% of the time (n=${hit.b.count})`; }
+    else tip.style.display="none";
+  };
+  c.onmouseleave = ()=>{ document.getElementById("tip").style.display="none"; };
+}
+
+/* ---------------------------------------------------------------- boot */
+if(token){ pollStatus(); pollEvents(); pollMetrics(); }
+setInterval(pollStatus, 3000);
+setInterval(pollEvents, 6000);
+setInterval(pollMetrics, 30000);
+</script>
+</body>
 </html>
