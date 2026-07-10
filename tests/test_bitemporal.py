@@ -60,8 +60,11 @@ def test_ledger_immutability(conn):
     insert_minimal_ledger_rows(conn)
     for table in LEDGER_TABLES:
         column = "question" if table == "forecast_contracts" else "id"
+        # The UPDATE must actually change the value: forbid_mutation()
+        # legitimately allows byte-identical no-op updates on
+        # forecast_contracts (the status-only carve-out).
         with pytest.raises(psycopg.Error):
-            conn.execute(f"UPDATE {table} SET {column} = {column}")
+            conn.execute(f"UPDATE {table} SET {column} = {column} || '_mut'")
             conn.commit()
         conn.rollback()
         with pytest.raises(psycopg.Error):
