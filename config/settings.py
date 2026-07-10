@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     fmp_api_key: str = ""
     anthropic_api_key: str = ""
     edgar_user_agent: str = "CatalystDesk research you@example.com"
+    api_bearer_token: str = ""
 
 
 @lru_cache
