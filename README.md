@@ -31,3 +31,30 @@ uv run python -m desk.entities.seed
 uv run ruff check
 uv run pytest
 ```
+
+## Running
+
+Everything below needs only `.env` filled in (API keys + `API_BEARER_TOKEN`).
+
+```powershell
+# job worker (drives parse -> triage -> research -> forecast -> challenge)
+uv run python -m desk.jobs.run_worker
+
+# API (bearer token required on every route except /healthz)
+uv run uvicorn desk.api.app:app --port 8000
+
+# ingestion (normally cron, see ops/crontab)
+uv run python -m desk.jobs.poll_edgar
+uv run python -m desk.jobs.snapshot_eod
+uv run python -m desk.jobs.snapshot_consensus
+uv run python -m desk.jobs.resolve_contracts
+```
+
+Human review moves a case out of `IN_REVIEW`:
+
+```powershell
+curl -X POST http://localhost:8000/cases/<case_id>/review `
+  -H "Authorization: Bearer $env:API_BEARER_TOKEN" `
+  -H "Content-Type: application/json" `
+  -d '{"approved": true, "actor": "human:you"}'
+```
