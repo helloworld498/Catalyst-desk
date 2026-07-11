@@ -14,7 +14,7 @@ human review via the API (ACTIVE / REJECTED).
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from psycopg import Connection
@@ -37,6 +37,11 @@ CONTRACT_SCHEMA_VERSION = "v1"
 TRIAGE_SOURCE_TYPES = {"edgar_filing", "press_release", "transcript", "news"}
 EVIDENCE_DOC_LIMIT = 3
 EVIDENCE_CHARS_PER_DOC = 12000
+# A contract must leave the human at least this long to review before its
+# deadline; enforced at the validation seam so the model gets the error back.
+MIN_REVIEW_WINDOW = timedelta(hours=24)
+# Probability bounds when a challenge adjustment is applied as a revision.
+REVISION_P_MIN, REVISION_P_MAX = 0.01, 0.99
 
 
 def _db_now(conn: Connection) -> datetime:
@@ -105,7 +110,13 @@ def handle_triage(payload: dict[str, Any]) -> None:
                 raise RuntimeError(f"document not parsed yet: {document_id}")
             input_data["EVIDENCE"] = build_document_evidence(conn, [document_id], as_of)
 
-    output, _call_id = run_agent("triage", None, AgentInput.model_validate(input_data))
+    output, _call_id = run_agent(
+        "triage",
+        None,
+        AgentInput.model_validate(input_data),
+        as_of=as_of,
+        allowed_document_ids={document_id} if document_id is not None else set(),
+    )
     assert isinstance(output, CaseTrigger)
     if not output.material:
         LOG.info("triage not material document_id=%s", document_id)
@@ -160,7 +171,10 @@ def handle_research(payload: dict[str, Any]) -> None:
             "EVIDENCE": evidence,
         }
     )
-    run_agent("research", case_id, input_obj)
+    run_agent(
+        "research", case_id, input_obj,
+        as_of=as_of, allowed_document_ids=set(document_ids),
+    )
     enqueue("run_agent:forecast", {"case_id": case_id})
 
 
@@ -195,7 +209,12 @@ def handle_forecast(payload: dict[str, Any]) -> None:
             "EVIDENCE": evidence,
         }
     )
-    output, call_id = run_agent("forecast", case_id, input_obj)
+    output, call_id = run_agent(
+        "forecast", case_id, input_obj,
+        as_of=as_of,
+        allowed_document_ids=set(document_ids),
+        min_deadline=as_of + MIN_REVIEW_WINDOW,
+    )
     assert isinstance(output, ForecastOutput)
 
     with connection() as conn, conn.transaction():
@@ -274,7 +293,7 @@ def handle_challenge(payload: dict[str, Any]) -> None:
         if contract is not None:
             forecast = conn.execute(
                 """
-                SELECT probability, abstained, abstain_reason
+                SELECT id, probability, abstained, abstain_reason, evidence_document_ids
                 FROM forecasts
                 WHERE contract_id = %s AND knowledge_time <= %s
                 ORDER BY knowledge_time DESC
@@ -297,11 +316,66 @@ def handle_challenge(payload: dict[str, Any]) -> None:
             "EVIDENCE": evidence,
         }
     )
-    output, _call_id = run_agent("challenge", case_id, input_obj)
+    output, call_id = run_agent(
+        "challenge", case_id, input_obj,
+        as_of=as_of, allowed_document_ids=set(document_ids),
+    )
     assert isinstance(output, CounterThesis)
 
-    transition(case_id, State.CHALLENGED, "agent:challenge")
+    with connection() as conn, conn.transaction():
+        _maybe_revise_forecast(conn, contract, forecast, output, call_id)
+        transition(case_id, State.CHALLENGED, "agent:challenge", conn=conn)
     transition(case_id, State.IN_REVIEW, "system")
+
+
+def _maybe_revise_forecast(
+    conn: Connection,
+    contract: dict[str, Any] | None,
+    base: dict[str, Any] | None,
+    challenge: CounterThesis,
+    call_id: str,
+) -> None:
+    """Apply a challenge's suggested adjustment as an append-only forecast
+    revision. The original row (p0) is preserved; scoring picks the latest
+    pre-deadline row, so the revision (p1) becomes the scored forecast once
+    the human approves the case. Brier(p0) - Brier(p1) measures the value
+    of the challenge."""
+    delta = challenge.probability_adjustment_suggested
+    if (
+        contract is None
+        or base is None
+        or challenge.verdict == "stands"
+        or not delta
+        or base.get("abstained")
+        or base.get("probability") is None
+    ):
+        return
+    already = conn.execute(
+        "SELECT 1 FROM forecasts WHERE contract_id = %s AND revision_of IS NOT NULL LIMIT 1",
+        (contract["id"],),
+    ).fetchone()
+    if already is not None:
+        return  # idempotent under job redelivery
+    revised = min(REVISION_P_MAX, max(REVISION_P_MIN, float(base["probability"]) + delta))
+    contrary_ids = [c.document_id for c in challenge.strongest_contrary_evidence]
+    evidence_ids = list(dict.fromkeys(list(base["evidence_document_ids"] or []) + contrary_ids))
+    conn.execute(
+        """
+        INSERT INTO forecasts (
+          id, contract_id, probability, abstained, scenario_json,
+          evidence_document_ids, agent_call_id, schema_version, revision_of
+        ) VALUES (%s, %s, %s, false, NULL, %s, %s, %s, %s)
+        """,
+        (
+            new_id(),
+            contract["id"],
+            revised,
+            evidence_ids,
+            call_id,
+            CONTRACT_SCHEMA_VERSION,
+            base["id"],
+        ),
+    )
 
 
 # ---------------------------------------------------------------- helpers

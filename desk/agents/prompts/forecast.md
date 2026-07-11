@@ -41,9 +41,11 @@ judged on calibration, not on sounding confident.
   what counts as YES.
 - resolution_criteria must name the exact figure, event, or threshold and
   where it will be published.
-- Deadline must be realistic for the event and use an explicit timezone
-  offset. Prefer deadlines shortly AFTER a scheduled disclosure event
-  (earnings date, decision date) rather than round dates. Avoid deadlines
+- Deadline must be realistic for the event, use an explicit timezone
+  offset, and fall AT LEAST 48 hours after now_utc — the desk needs review
+  time before the contract goes live. Prefer deadlines shortly AFTER a
+  scheduled disclosure event (earnings date, decision date) rather than
+  round dates. Avoid deadlines
   that straddle unrelated macro events listed in market_context unless the
   thesis is about them.
 - The contract should capture the case's central uncertainty — the thing

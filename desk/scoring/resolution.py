@@ -14,6 +14,14 @@ def utcnow() -> datetime:
 
 
 def mark_resolution_due() -> int:
+    """Sweep open contracts whose deadline has passed.
+
+    ACTIVE cases transition to RESOLVING (with a resolution_due marker,
+    emitted once). Cases still awaiting review get a one-time warning
+    marker but are NOT consumed — the next sweep after human approval
+    still picks them up. Fixes the stranding bug where a deadline passing
+    during IN_REVIEW permanently suppressed resolution.
+    """
     count = 0
     with connection() as conn, conn.transaction():
         rows = conn.execute(
@@ -24,27 +32,52 @@ def mark_resolution_due() -> int:
                 WHERE fc.status = 'open'
                   AND fc.deadline < now()
                   AND NOT EXISTS (
-                    SELECT 1
-                    FROM case_events ce
-                    WHERE ce.case_id = fc.case_id
-                      AND ce.event_type = 'resolution_due'
-                      AND ce.payload->>'contract_id' = fc.id
+                    SELECT 1 FROM resolutions r WHERE r.contract_id = fc.id
                   )
                 FOR UPDATE OF fc, c SKIP LOCKED
                 """
         ).fetchall()
         for row in rows:
-            conn.execute(
-                """
-                    INSERT INTO case_events (id, case_id, event_type, actor, payload)
-                    VALUES (%s, %s, 'resolution_due', 'system', %s)
-                    """,
-                (new_id(), row["case_id"], jsonb({"contract_id": row["contract_id"]})),
-            )
-            if row["state"] == State.ACTIVE.value:
+            state = State(row["state"])
+            if state == State.ACTIVE:
+                if _marker_absent(conn, row["case_id"], "resolution_due", row["contract_id"]):
+                    conn.execute(
+                        """
+                        INSERT INTO case_events (id, case_id, event_type, actor, payload)
+                        VALUES (%s, %s, 'resolution_due', 'system', %s)
+                        """,
+                        (new_id(), row["case_id"], jsonb({"contract_id": row["contract_id"]})),
+                    )
                 transition(row["case_id"], State.RESOLVING, "system", conn=conn)
-            count += 1
+                count += 1
+            elif state in {State.RESOLVING, State.RESOLVED, State.SCORED, State.CLOSED}:
+                continue  # already in the resolution path
+            else:
+                # Deadline passed before approval — warn once, leave the
+                # contract eligible for future sweeps.
+                if _marker_absent(
+                    conn, row["case_id"], "deadline_passed_pre_approval", row["contract_id"]
+                ):
+                    conn.execute(
+                        """
+                        INSERT INTO case_events (id, case_id, event_type, actor, payload)
+                        VALUES (%s, %s, 'deadline_passed_pre_approval', 'system', %s)
+                        """,
+                        (new_id(), row["case_id"], jsonb({"contract_id": row["contract_id"]})),
+                    )
     return count
+
+
+def _marker_absent(conn, case_id: str, event_type: str, contract_id: str) -> bool:
+    row = conn.execute(
+        """
+        SELECT 1 FROM case_events
+        WHERE case_id = %s AND event_type = %s AND payload->>'contract_id' = %s
+        LIMIT 1
+        """,
+        (case_id, event_type, contract_id),
+    ).fetchone()
+    return row is None
 
 
 def record_resolution(
@@ -76,6 +109,21 @@ def record_resolution(
         ).fetchone()
         if contract is None:
             raise ValueError(f"contract not found: {contract_id}")
+
+        # Idempotent: a contract resolves exactly once. Re-recording the
+        # same outcome returns the existing resolution; a conflicting
+        # outcome is an error (corrections are voids + new contracts).
+        existing = conn.execute(
+            "SELECT id, outcome, voided FROM resolutions WHERE contract_id = %s",
+            (contract_id,),
+        ).fetchone()
+        if existing is not None:
+            if bool(existing["voided"]) == voided and existing["outcome"] == outcome:
+                return existing["id"]
+            raise ValueError(
+                f"contract already resolved differently: {contract_id} "
+                f"(existing outcome={existing['outcome']} voided={existing['voided']})"
+            )
 
         resolution_id = new_id()
         conn.execute(

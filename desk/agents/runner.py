@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import json
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -41,7 +42,15 @@ class AgentValidationError(ValueError):
     pass
 
 
-def run_agent(agent: str, case_id: str | None, input_obj: BaseModel) -> tuple[BaseModel, str]:
+def run_agent(
+    agent: str,
+    case_id: str | None,
+    input_obj: BaseModel,
+    *,
+    as_of: datetime | None = None,
+    allowed_document_ids: set[str] | None = None,
+    min_deadline: datetime | None = None,
+) -> tuple[BaseModel, str]:
     if agent not in OUTPUT_MODELS:
         raise ValueError(f"unknown agent: {agent}")
     output_model = OUTPUT_MODELS[agent]
@@ -63,6 +72,9 @@ def run_agent(agent: str, case_id: str | None, input_obj: BaseModel) -> tuple[Ba
             max_tokens=int(tier["max_tokens"]),
             use_batch=bool(tier.get("batch", False)),
             thinking=bool(tier.get("thinking", False)),
+            as_of=as_of,
+            allowed_document_ids=allowed_document_ids,
+            min_deadline=min_deadline,
         )
         if output is not None:
             if case_id is not None:
@@ -114,6 +126,9 @@ def _invoke_validate_log(
     max_tokens: int,
     use_batch: bool = False,
     thinking: bool = False,
+    as_of: datetime | None = None,
+    allowed_document_ids: set[str] | None = None,
+    min_deadline: datetime | None = None,
 ) -> tuple[BaseModel | None, str | None, str]:
     started = time.monotonic()
     text: str | None = None
@@ -128,7 +143,22 @@ def _invoke_validate_log(
             prompt_text, model_id, max_tokens, thinking=thinking
         )
         output = output_model.model_validate_json(text)
-        referential_checks(output)
+        referential_checks(
+            output,
+            as_of=as_of,
+            allowed_document_ids=allowed_document_ids,
+            expected_case_id=case_id,
+        )
+        if (
+            min_deadline is not None
+            and isinstance(output, ForecastOutput)
+            and not output.abstained
+            and output.contract.deadline < min_deadline
+        ):
+            raise ValueError(
+                f"contract deadline {output.contract.deadline.isoformat()} leaves "
+                f"insufficient review time; must be at or after {min_deadline.isoformat()}"
+            )
         output_json = output.model_dump(mode="json")
         valid = True
     except (ValidationError, ValueError, json.JSONDecodeError, anthropic.APIError) as exc:
@@ -261,24 +291,48 @@ def call_anthropic_batch(
     raise RuntimeError(f"batch returned no results: {batch.id}")
 
 
-def referential_checks(output: BaseModel) -> None:
+def referential_checks(
+    output: BaseModel,
+    *,
+    as_of: datetime | None = None,
+    allowed_document_ids: set[str] | None = None,
+    expected_case_id: str | None = None,
+) -> None:
     doc_ids = document_ids_in_model(output)
+
+    # Cited documents must come from the evidence set this agent was given,
+    # not merely exist somewhere in the ledger.
+    if allowed_document_ids is not None:
+        outside = doc_ids - set(allowed_document_ids)
+        if outside:
+            raise ValueError(
+                "cited document_ids are not in the evidence supplied to this call: "
+                + ", ".join(sorted(outside))
+            )
+
+    # The model must not relabel which case it is working (echo check).
+    echoed = getattr(output, "case_id", None)
+    if expected_case_id is not None and echoed is not None and echoed != expected_case_id:
+        raise ValueError(f"case_id mismatch: expected {expected_case_id}, got {echoed}")
+
     documents: dict[str, str] = {}
     with connection() as conn:
+        if as_of is None:
+            as_of = conn.execute("SELECT now() AS now").fetchone()["now"]
         for document_id in doc_ids:
             row = conn.execute(
-                "SELECT parsed_text FROM documents WHERE id = %s AND knowledge_time <= now()",
-                (document_id,),
+                "SELECT parsed_text FROM documents WHERE id = %s AND knowledge_time <= %s",
+                (document_id, as_of),
             ).fetchone()
             if row is None:
-                raise ValueError(f"document_id does not exist: {document_id}")
+                raise ValueError(f"document_id does not exist as of {as_of}: {document_id}")
             documents[document_id] = row["parsed_text"] or ""
 
         if isinstance(output, CaseTrigger):
             for entity_id in output.entity_ids:
                 row = conn.execute(
-                    "SELECT id FROM entities WHERE id = %s AND knowledge_time <= now()",
-                    (entity_id,),
+                    "SELECT id FROM entities WHERE id = %s AND knowledge_time <= %s",
+                    (entity_id, as_of),
                 ).fetchone()
                 if row is None:
                     raise ValueError(f"entity_id does not exist: {entity_id}")

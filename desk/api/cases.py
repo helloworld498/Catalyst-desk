@@ -7,6 +7,7 @@ from desk.db.json import jsonb
 from desk.db.pool import connection
 from desk.ids import new_id
 from desk.pipeline.states import State, transition
+from desk.scoring.resolution import record_resolution
 
 router = APIRouter()
 
@@ -15,6 +16,14 @@ class ReviewRequest(BaseModel):
     approved: bool
     actor: str = Field(pattern=r"^human:.+")
     note: str | None = None
+
+
+class ResolveRequest(BaseModel):
+    actor: str = Field(pattern=r"^human:.+")
+    outcome: bool | None = None
+    voided: bool = False
+    void_reason: str | None = None
+    resolution_document_id: str | None = None
 
 
 @router.get("/cases/{case_id}")
@@ -78,4 +87,45 @@ def review_case(case_id: str, request: ReviewRequest) -> dict[str, str]:
             request.actor,
             conn=conn,
         )
+        open_contracts = []
+        if not request.approved:
+            open_contracts = [
+                row["id"]
+                for row in conn.execute(
+                    "SELECT id FROM forecast_contracts WHERE case_id = %s AND status = 'open'",
+                    (case_id,),
+                ).fetchall()
+            ]
+
+    # Rejected cases must not leave contracts dangling open: void them,
+    # attributed to the rejecting human. record_resolution is idempotent.
+    for contract_id in open_contracts:
+        record_resolution(
+            contract_id,
+            voided=True,
+            void_reason="case_rejected",
+            resolution_document_id=None,
+            resolved_by=request.actor,
+        )
     return {"case_id": case_id, "state": "ACTIVE" if request.approved else "REJECTED"}
+
+
+@router.post("/contracts/{contract_id}/resolve")
+def resolve_contract(contract_id: str, request: ResolveRequest) -> dict[str, str]:
+    try:
+        resolution_id = record_resolution(
+            contract_id,
+            outcome=request.outcome,
+            voided=request.voided,
+            void_reason=request.void_reason,
+            resolution_document_id=request.resolution_document_id,
+            resolved_by=request.actor,
+        )
+    except ValueError as exc:
+        message = str(exc)
+        if "not found" in message:
+            raise HTTPException(status_code=404, detail=message) from exc
+        if "already resolved differently" in message:
+            raise HTTPException(status_code=409, detail=message) from exc
+        raise HTTPException(status_code=422, detail=message) from exc
+    return {"contract_id": contract_id, "resolution_id": resolution_id}
