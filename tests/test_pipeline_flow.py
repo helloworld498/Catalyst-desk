@@ -83,7 +83,7 @@ def make_fake_call_anthropic(entity_id: str):
                 ],
                 "flip_condition": "Guidance is cut at the next earnings release.",
                 "probability_adjustment_suggested": -0.05,
-                "verdict": "stands",
+                "verdict": "weakened",
             }
         else:
             raise AssertionError(f"unrecognized agent prompt: {prompt_text[:100]}")
@@ -153,13 +153,19 @@ def test_full_pipeline_document_to_closed_case(conn, monkeypatch):
     assert contract["created_from_agent_call"] is not None
     assert contract["schema_version"] == "v1"
 
-    forecast = conn.execute(
-        "SELECT * FROM forecasts WHERE contract_id = %s", (contract["id"],)
-    ).fetchone()
-    assert forecast is not None
-    assert float(forecast["probability"]) == 0.65
-    assert forecast["evidence_document_ids"] == [document_id]
-    assert forecast["schema_version"] == "v1"
+    forecast_rows = conn.execute(
+        "SELECT * FROM forecasts WHERE contract_id = %s ORDER BY knowledge_time",
+        (contract["id"],),
+    ).fetchall()
+    # p0 preserved + challenge-applied revision (0.65 - 0.05), append-only.
+    assert len(forecast_rows) == 2
+    original, revision = forecast_rows
+    assert float(original["probability"]) == 0.65
+    assert original["revision_of"] is None
+    assert original["evidence_document_ids"] == [document_id]
+    assert original["schema_version"] == "v1"
+    assert float(revision["probability"]) == 0.60
+    assert revision["revision_of"] == original["id"]
 
     # Replayability is the definition of done (AGENTS.md 1.7). The +1 minute
     # covers app-clock vs DB-clock skew on rows just stamped by now().
@@ -201,7 +207,7 @@ def test_full_pipeline_document_to_closed_case(conn, monkeypatch):
         mx = client.get("/metrics", headers=headers)
         assert mx.status_code == 200
         mbody = mx.json()
-        assert mbody["forecasts"]["total"] == 1
+        assert mbody["forecasts"]["total"] == 2  # p0 + challenge revision
         assert mbody["ledger"]["contracts"] == 1
         assert len(mbody["agents"]) == 4
     finally:
@@ -223,7 +229,9 @@ def test_full_pipeline_document_to_closed_case(conn, monkeypatch):
         "SELECT * FROM scores WHERE contract_id = %s", (contract["id"],)
     ).fetchone()
     assert score is not None
-    assert abs(float(score["brier"]) - (0.65 - 1.0) ** 2) < 1e-9
+    # The revision (p1 = 0.60) is the scored forecast, not p0.
+    assert score["forecast_id"] == revision["id"]
+    assert abs(float(score["brier"]) - (0.60 - 1.0) ** 2) < 1e-9
 
     contract_after = conn.execute(
         "SELECT status FROM forecast_contracts WHERE id = %s", (contract["id"],)

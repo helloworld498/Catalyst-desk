@@ -72,29 +72,58 @@ Handlers are idempotent against at-least-once job delivery (state-checked).
   `uv run --with pgserver` bootstraps an ephemeral one for tests.
 - Always run `uv run ruff check` and `uv run pytest` before committing.
 
-## Prioritized backlog (agreed 2026-07-10, in order)
+## Scoring-loop semantics (added 2026-07-11 after external review)
 
-1. **Prompt overhaul** — superforecaster procedure (outside view/base rates,
-   decomposition, premortem, explicit updating) in `desk/agents/prompts/`;
-   enable adaptive thinking for forecast/challenge; inject calibration
-   self-feedback (system's own Brier by category, queried from ledger) into
-   forecast prompts.
-2. **Telegram alerts** — case opened / IN_REVIEW / dislocation → push. The
+- `POST /contracts/{id}/resolve` (human actor) resolves/voids; idempotent —
+  same outcome returns the existing resolution, conflicting outcome 409s.
+  Corrections are void + new contract, never re-resolution.
+- Rejecting a case voids its open contracts (attributed to the rejecting
+  human). Deadlines passing during IN_REVIEW warn once but stay eligible —
+  the sweep only consumes contracts it can actually transition.
+- Challenge with verdict != stands and a suggested delta creates an
+  append-only forecast **revision** (`revision_of`); scoring picks the
+  latest pre-deadline row, so p1 is scored and Brier(p0)-Brier(p1) measures
+  challenge value. p0 is never overwritten.
+- Contracts must leave >= 24h review time (MIN_REVIEW_WINDOW, enforced at
+  the validation seam with retry-with-error).
+- Agents may only cite documents from the evidence set supplied to that
+  call; case_id echoes are checked; referential checks use the call's
+  as_of, not now(). ALL trigger data (incl. FMP earnings-date changes) is
+  stored as a document before any agent reads it.
+- Evaluation claims follow `docs/evaluation-protocol.md` (pre-registered
+  baselines, inclusion rules, ~350-resolution power reality). Raw mean
+  Brier is not skill; never claim skill without baseline-relative numbers.
+
+## Prioritized backlog (updated 2026-07-11, in order)
+
+1. **Telegram alerts** — case opened / IN_REVIEW / dislocation → push. The
    user's core pain is "I'm human, I miss movements."
-3. **Dislocation scanner** — deterministic: >2σ move vs 60-day vol on
+2. **Dislocation scanner** — deterministic: >2σ move vs 60-day vol on
    `price_snapshots`, no open case → auto-triage. NOT an LLM.
-4. **Macro calendar** — CPI/FOMC/jobs dates as a table; inject into
+3. **Macro calendar** — CPI/FOMC/jobs dates as a table; inject into
    `market_context` so contracts don't straddle macro coin-flips.
-5. **Transcripts ingestion** (FMP) — earnings calls are the #1 junior-analyst
+4. **Transcripts ingestion** (FMP) — earnings calls are the #1 junior-analyst
    workload; prerequisite for earnings-night flow.
-6. **Scout agent** (pull side) — per-case web search/fetch; everything it
+5. **Ops hardening** — worker service definition, DB-aware healthz, queue
+   age/dead-job metrics + alerts, backups; deterministic execution keys +
+   batch provider-request-id resume before flipping `batch: true`.
+6. **Replay → audit-reconstruction upgrade** — store input row hashes +
+   code/prompt/config versions per call; verify prompt hashes; event-sourced
+   case state (review doc P1).
+7. **Scout agent** (pull side) — per-case web search/fetch; everything it
    reads is stored as a document before citation.
-7. **Morning Brief** artifact, **KPI ledger** (point-in-time KPI store),
-   earnings-night flow, drafted research notes, expectation-gap screen,
-   benchmark report page. See roadmap doc.
-8. Dashboard art overhaul (screenshot-driven).
+8. **Shadow debate experiment** (per evaluation-protocol arms A-D) — needs a
+   DeepSeek/OpenAI-compatible provider seam + forecast_initial/revision
+   split. Shadow-only until the power target; NOT an architecture rewrite.
+9. **Morning Brief**, **KPI ledger**, earnings-night flow, expectation-gap
+   screen, benchmark report page. See roadmap doc.
+10. Option-chain storage diet (derived fields + compressed raw artifact) and
+    a properly interpolated 30-day IV.
 
 Push = deterministic sensors, never agents. Pull = the scout agent.
+Prompt overhaul + calibration self-feedback: DONE 2026-07-10.
+Scoring loop, revisions, evidence boundaries, implied-move + EDGAR fixes:
+DONE 2026-07-11.
 
 ## Deferred / non-goals reaffirmed
 

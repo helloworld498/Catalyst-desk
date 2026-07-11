@@ -60,6 +60,13 @@ matter. Sizing up because "it's working" is a kill-criteria failure.
   manufactures its own point-in-time history by snapshotting daily into the
   bitemporal ledger. Every day the cron isn't running is history that can
   never be bought back.
+- **Licensing correction (2026-07-11):** individual/consumer data tiers
+  (Massive née Polygon, FMP) are licensed for **personal, non-business use**.
+  Fine for Stage 1 (trading our own account); the moment any client or
+  design partner sees output derived from the data, commercial/business
+  licensing is required — and FMP treats display/redistribution as a
+  separate commercial tier. Budget the business tiers into any client-facing
+  economics and verify derived-data rights in writing before the first demo.
 
 ### Month ~4 — the one real purchase
 
