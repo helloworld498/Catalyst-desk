@@ -57,8 +57,10 @@ Handlers are idempotent against at-least-once job delivery (state-checked).
   `/healthz` and static `/dash` exempt.
 - Dashboard: `dash/index.html`, single file, canvas pixel office served at
   `/dash`; read-only except review buttons (which use the normal API).
-  **Art is v0 and owes an overhaul** — iterate with a screenshot loop
-  (playwright) + a client-side demo-data mode, don't draw blind.
+  Art overhauled 2026-07-11 (suited sprite agents, modern office).
+  `?demo=1` = client-side canned data, no auth (offline demos);
+  `?tab=metrics` deep link. **Iterate art via playwright screenshots of
+  the demo mode — never draw blind.**
 - `schema_version` column on forecast_contracts/forecasts (currently 'v1');
   migrations forward-only, never edit applied migration files (hash-checked).
 - Tests: `uv run pytest` — full suite runs against local Postgres.
