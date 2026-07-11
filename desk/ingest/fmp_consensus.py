@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 from datetime import UTC, date, datetime
 from typing import Any
@@ -10,6 +11,7 @@ from config.settings import get_settings
 from desk.db.json import jsonb
 from desk.db.pool import connection
 from desk.ids import new_id
+from desk.ledger.documents import store_document
 from desk.pipeline.queue import enqueue
 
 LOG = logging.getLogger(__name__)
@@ -182,6 +184,28 @@ def enqueue_if_earnings_changed(conn, entity_id: str, ticker: str, current: list
             str(row.get("date")) for row in previous["earnings_calendar"] if row.get("date")
         )
     if previous_dates and previous_dates != current_dates:
+        # Evidence discipline: the trigger data becomes a stored document
+        # BEFORE any agent may read or cite it — never inline prompt text.
+        payload = json.dumps(
+            {
+                "reason": "earnings_date_changed",
+                "ticker": ticker,
+                "previous_dates": previous_dates,
+                "current_dates": current_dates,
+                "calendar": current,
+            },
+            sort_keys=True,
+            default=str,
+            indent=2,
+        ).encode("utf-8")
+        document_id = store_document(
+            source_type="vendor_note",
+            source_url=f"fmp://earning_calendar/{ticker}",
+            raw=payload,
+            publisher_time=None,
+            entity_id=entity_id,
+            meta={"content_type": "application/json", "reason": "earnings_date_changed"},
+        )
         enqueue(
             "run_agent:triage",
             {
@@ -191,7 +215,7 @@ def enqueue_if_earnings_changed(conn, entity_id: str, ticker: str, current: list
                     "ticker": ticker,
                     "entity_id": entity_id,
                     "reason": "earnings_date_changed",
-                    "EVIDENCE": str(current),
+                    "document_id": document_id,
                 },
             },
             conn=conn,

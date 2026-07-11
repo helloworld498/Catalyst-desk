@@ -60,10 +60,20 @@ def poll_entity(client: httpx.Client, conn, entity_id: str, cik: str) -> None:
         if filing.get("form") not in FORM_TYPES:
             continue
         accession_no = filing["accessionNumber"]
-        if accession_exists(conn, accession_no):
+        primary = filing["primaryDocument"]
+        # The primary document is stored LAST, so it doubles as the
+        # completion marker: a crash mid-accession leaves the primary
+        # missing and the whole accession is retried next poll (already
+        # stored exhibits are skipped per-component below). This fixes the
+        # bug where a partial download permanently suppressed exhibits.
+        if component_stored(conn, accession_no, primary):
             continue
         publisher_time = parse_acceptance_time(filing.get("acceptanceDateTime"))
-        for filename in primary_and_exhibits(client, cik, accession_no, filing):
+        filenames = primary_and_exhibits(client, cik, accession_no, filing)
+        ordered = [name for name in filenames if name != primary] + [primary]
+        for filename in ordered:
+            if component_stored(conn, accession_no, filename):
+                continue
             url = archive_url(cik, accession_no, filename)
             raw = edgar_get_bytes(client, url)
             # store_document enqueues parse_document; the parse handler
@@ -77,7 +87,7 @@ def poll_entity(client: httpx.Client, conn, entity_id: str, cik: str) -> None:
                 meta={
                     "accession_no": accession_no,
                     "form_type": filing.get("form"),
-                    "primary_document": filing.get("primaryDocument"),
+                    "primary_document": primary,
                     "filename": filename,
                 },
             )
@@ -93,10 +103,14 @@ def zip_recent_filings(recent: dict[str, list[Any]]) -> list[dict[str, Any]]:
     return rows
 
 
-def accession_exists(conn, accession_no: str) -> bool:
+def component_stored(conn, accession_no: str, filename: str) -> bool:
     row = conn.execute(
-        "SELECT 1 FROM documents WHERE meta->>'accession_no' = %s LIMIT 1",
-        (accession_no,),
+        """
+        SELECT 1 FROM documents
+        WHERE meta->>'accession_no' = %s AND meta->>'filename' = %s
+        LIMIT 1
+        """,
+        (accession_no, filename),
     ).fetchone()
     return row is not None
 

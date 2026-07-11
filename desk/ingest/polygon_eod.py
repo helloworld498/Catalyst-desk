@@ -49,13 +49,49 @@ def snapshot_eod(trading_date: date | None = None) -> None:
                 if price is not None:
                     write_price_snapshot(conn, entity_id, trading_date, price)
                 chain = fetch_option_chain(client, settings.polygon_api_key, ticker)
-                fields = derive_option_fields(chain, spot=spot_from_price(price))
+                fields = derive_option_fields(
+                    chain,
+                    spot=spot_from_price(price),
+                    next_earnings_date=next_earnings_date(conn, entity_id, trading_date),
+                )
                 write_option_snapshot(conn, entity_id, trading_date, fields, chain)
             except Exception:
                 failures += 1
                 LOG.exception("polygon_eod per-name failure ticker=%s", ticker)
         if universe and failures / len(universe) > 0.20:
             raise RuntimeError(f"polygon_eod failed for {failures}/{len(universe)} names")
+
+
+def next_earnings_date(conn, entity_id: str, as_of_date: date) -> date | None:
+    """Next scheduled earnings date from the latest FMP consensus snapshot.
+
+    The earnings calendar rides along in consensus_snapshots.raw (written by
+    snapshot_consensus). Without it the implied-move field is null — which
+    was silently always the case before this plumbing existed.
+    """
+    row = conn.execute(
+        """
+        SELECT raw->'earnings_calendar' AS calendar
+        FROM consensus_snapshots
+        WHERE entity_id = %s
+          AND metric = 'eps_next_q'
+          AND raw ? 'earnings_calendar'
+        ORDER BY knowledge_time DESC
+        LIMIT 1
+        """,
+        (entity_id,),
+    ).fetchone()
+    if row is None or not row["calendar"]:
+        return None
+    candidates = []
+    for item in row["calendar"]:
+        value = str(item.get("date", ""))[:10]
+        try:
+            candidates.append(date.fromisoformat(value))
+        except ValueError:
+            continue
+    future = sorted(d for d in candidates if d >= as_of_date)
+    return future[0] if future else None
 
 
 def load_universe(conn, as_of: datetime) -> list[tuple[str, str]]:
