@@ -910,11 +910,20 @@ async function openCasePanel(caseId){
     html += `<h3>contract</h3><div class="claim" style="border-left-color:var(--s3)">
       <b>${esc(ct.question)}</b><span class="q">${esc(ct.resolution_criteria)}</span>
       <span class="src">deadline ${fmtTs(ct.deadline)} · ${esc(ct.status)}</span></div>`;
+    if(ct.status==="open" && (c.state==="ACTIVE"||c.state==="RESOLVING")){
+      html += `<div class="btnrow">
+        <button class="btn approve" onclick="resolveContract('${esc(c.id)}','${esc(ct.id)}',true,false)">RESOLVE YES</button>
+        <button class="btn reject" onclick="resolveContract('${esc(c.id)}','${esc(ct.id)}',false,false)">RESOLVE NO</button>
+        <button class="btn" style="background:#5a6270" onclick="resolveContract('${esc(c.id)}','${esc(ct.id)}',null,true)">VOID</button>
+      </div>
+      <div style="color:var(--muted);font-size:11px;margin-top:4px">resolution recorded as human:${esc(reviewer)} — grades the forecast permanently</div>`;
+    }
   }
   for(const f of d.forecasts||[]){
+    const rev = f.revision_of ? ' <span class="badge" style="background:#3d4450;color:var(--ink2)">REVISED</span>' : "";
     html += f.abstained
       ? `<div class="kv"><div>forecast</div><div><span class="badge bad">ABSTAINED</span> ${esc(f.abstain_reason||"")}</div></div>`
-      : `<div class="kv"><div>forecast</div><div style="font-size:18px;font-weight:600">${Math.round(f.probability*100)}%</div></div>`;
+      : `<div class="kv"><div>forecast</div><div style="font-size:18px;font-weight:600">${Math.round(f.probability*100)}%${rev}</div></div>`;
   }
   if(c.state==="IN_REVIEW") html += `<div class="btnrow">
     <button class="btn approve" onclick="review('${esc(c.id)}',true)">APPROVE → ACTIVE</button>
@@ -938,7 +947,22 @@ async function review(caseId, approved){
     await pollStatus(); openCasePanel(caseId);
   }catch(e){ alert("review failed: "+e.message); }
 }
-window.review = review; window.closePanel = closePanel; window.openCasePanel = openCasePanel;
+async function resolveContract(caseId, contractId, outcome, voided){
+  if(DEMO){ alert("demo mode — resolutions are disabled"); return; }
+  try{
+    await api("/contracts/"+encodeURIComponent(contractId)+"/resolve", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({
+        actor:"human:"+(reviewer||"reviewer"),
+        outcome: voided ? null : outcome,
+        voided: voided,
+        void_reason: voided ? "voided via dashboard" : null,
+      })});
+    await pollStatus(); openCasePanel(caseId);
+  }catch(e){ alert("resolve failed: "+e.message); }
+}
+window.review = review; window.resolveContract = resolveContract;
+window.closePanel = closePanel; window.openCasePanel = openCasePanel;
 
 function openTrayPanel(){
   panelMode = {type:"tray"};
