@@ -26,6 +26,7 @@ from desk.db.pool import connection
 from desk.ids import new_id
 from desk.pipeline.queue import enqueue
 from desk.pipeline.states import State, create_case, transition
+from desk.scoring.calibration import category_feedback
 
 LOG = logging.getLogger(__name__)
 
@@ -180,6 +181,7 @@ def handle_forecast(payload: dict[str, Any]) -> None:
         document_ids = _case_document_ids(conn, case, as_of)
         evidence = build_document_evidence(conn, document_ids, as_of)
         context = market_context(conn, case["entity_id"], as_of)
+        feedback = category_feedback(conn, case["category"], as_of)
 
     input_obj = AgentInput.model_validate(
         {
@@ -188,6 +190,7 @@ def handle_forecast(payload: dict[str, Any]) -> None:
             "category": case["category"],
             "research": research,
             "market_context": context,
+            "calibration_feedback": feedback,
             "now_utc": as_of.isoformat(),
             "EVIDENCE": evidence,
         }

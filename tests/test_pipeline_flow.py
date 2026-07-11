@@ -27,7 +27,7 @@ def make_fake_call_anthropic(entity_id: str):
         assert match is not None, "case_id missing from prompt input_json"
         return match.group(1)
 
-    def fake(prompt_text: str, model_id: str, max_tokens: int):
+    def fake(prompt_text: str, model_id: str, max_tokens: int, thinking: bool = False):
         doc_ids = re.findall(r"\[document_id=([^\]]+)\]", prompt_text)
         doc_id = doc_ids[0] if doc_ids else None
         if "triage analyst" in prompt_text:
@@ -54,7 +54,11 @@ def make_fake_call_anthropic(entity_id: str):
                 "consensus_context": "Street expected low-teens growth.",
                 "unresolved_questions": [],
             }
-        elif "forecast analyst" in prompt_text:
+        elif "senior forecaster" in prompt_text:
+            # The superforecaster prompt must receive the ledger's own
+            # calibration record and the procedure steps.
+            assert '"calibration_feedback"' in prompt_text
+            assert "OUTSIDE VIEW" in prompt_text
             out = {
                 "contract": {
                     "question": "Will FY revenue guidance be raised at the next earnings release?",
@@ -247,7 +251,7 @@ def test_non_material_triage_opens_no_case(conn, monkeypatch):
     entity_id = "entity_quiet"
     seed_entity(conn, entity_id)
 
-    def fake(prompt_text: str, model_id: str, max_tokens: int):
+    def fake(prompt_text: str, model_id: str, max_tokens: int, thinking: bool = False):
         out = {
             "material": False,
             "entity_ids": [],

@@ -62,6 +62,7 @@ def run_agent(agent: str, case_id: str | None, input_obj: BaseModel) -> tuple[Ba
             model_id=tier["model"],
             max_tokens=int(tier["max_tokens"]),
             use_batch=bool(tier.get("batch", False)),
+            thinking=bool(tier.get("thinking", False)),
         )
         if output is not None:
             if case_id is not None:
@@ -112,6 +113,7 @@ def _invoke_validate_log(
     model_id: str,
     max_tokens: int,
     use_batch: bool = False,
+    thinking: bool = False,
 ) -> tuple[BaseModel | None, str | None, str]:
     started = time.monotonic()
     text: str | None = None
@@ -122,7 +124,9 @@ def _invoke_validate_log(
 
     try:
         call = call_anthropic_batch if use_batch else call_anthropic
-        text, input_tokens, output_tokens = call(prompt_text, model_id, max_tokens)
+        text, input_tokens, output_tokens = call(
+            prompt_text, model_id, max_tokens, thinking=thinking
+        )
         output = output_model.model_validate_json(text)
         referential_checks(output)
         output_json = output.model_dump(mode="json")
@@ -167,28 +171,50 @@ def _invoke_validate_log(
     return output, error, call_id
 
 
+def _request_params(
+    prompt_text: str,
+    model_id: str,
+    max_tokens: int,
+    thinking: bool,
+) -> dict[str, Any]:
+    # No sampling params: temperature/top_p/top_k are rejected (400) on
+    # current Claude models (Opus 4.8 / Sonnet 5 / Haiku 4.5 family).
+    # thinking uses the adaptive form; the old budget_tokens form also 400s.
+    # Opus models run without thinking unless it is set explicitly.
+    params: dict[str, Any] = {
+        "model": model_id,
+        "max_tokens": max_tokens,
+        "messages": [{"role": "user", "content": prompt_text + "\n\nReturn JSON only."}],
+    }
+    if thinking:
+        params["thinking"] = {"type": "adaptive"}
+    return params
+
+
+def _extract_text(message: Any) -> tuple[str, int | None, int | None]:
+    text_parts = [
+        block.text for block in message.content if getattr(block, "type", None) == "text"
+    ]
+    usage = getattr(message, "usage", None)
+    return (
+        "".join(text_parts).strip(),
+        getattr(usage, "input_tokens", None),
+        getattr(usage, "output_tokens", None),
+    )
+
+
 def call_anthropic(
     prompt_text: str,
     model_id: str,
     max_tokens: int,
+    thinking: bool = False,
 ) -> tuple[str, int | None, int | None]:
     settings = get_settings()
     client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
-    # No sampling params: temperature/top_p/top_k are rejected (400) on
-    # current Claude models (Opus 4.8 / Sonnet 5 / Haiku 4.5 family).
     response = client.messages.create(
-        model=model_id,
-        max_tokens=max_tokens,
-        messages=[{"role": "user", "content": prompt_text + "\n\nReturn JSON only."}],
+        **_request_params(prompt_text, model_id, max_tokens, thinking)
     )
-    text_parts = [
-        block.text for block in response.content if getattr(block, "type", None) == "text"
-    ]
-    text = "".join(text_parts).strip()
-    usage = getattr(response, "usage", None)
-    input_tokens = getattr(usage, "input_tokens", None)
-    output_tokens = getattr(usage, "output_tokens", None)
-    return text, input_tokens, output_tokens
+    return _extract_text(response)
 
 
 BATCH_POLL_INTERVAL_S = 15
@@ -199,6 +225,7 @@ def call_anthropic_batch(
     prompt_text: str,
     model_id: str,
     max_tokens: int,
+    thinking: bool = False,
 ) -> tuple[str, int | None, int | None]:
     """Same call via the Message Batches API: 50% cheaper, minutes of latency.
 
@@ -212,13 +239,7 @@ def call_anthropic_batch(
         requests=[
             {
                 "custom_id": "call",
-                "params": {
-                    "model": model_id,
-                    "max_tokens": max_tokens,
-                    "messages": [
-                        {"role": "user", "content": prompt_text + "\n\nReturn JSON only."}
-                    ],
-                },
+                "params": _request_params(prompt_text, model_id, max_tokens, thinking),
             }
         ]
     )
@@ -236,16 +257,7 @@ def call_anthropic_batch(
     for result in client.messages.batches.results(batch.id):
         if result.result.type != "succeeded":
             raise RuntimeError(f"batch request {result.result.type}: {batch.id}")
-        message = result.result.message
-        text_parts = [
-            block.text for block in message.content if getattr(block, "type", None) == "text"
-        ]
-        usage = getattr(message, "usage", None)
-        return (
-            "".join(text_parts).strip(),
-            getattr(usage, "input_tokens", None),
-            getattr(usage, "output_tokens", None),
-        )
+        return _extract_text(result.result.message)
     raise RuntimeError(f"batch returned no results: {batch.id}")
 
 

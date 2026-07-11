@@ -1,8 +1,12 @@
+# thinking: true = adaptive extended thinking ({type: adaptive}); required
+#   explicitly on Opus models (they run without thinking when omitted).
+#   Thinking tokens count against max_tokens, hence the headroom on those
+#   tiers. Not supported on haiku-4-5 (older generation) — leave it off.
 # batch: true routes the tier through the Message Batches API — a flat 50%
-# token discount at the cost of minutes of latency per call (fine for this
-# EOD pipeline). The worker heartbeats its lock, so long calls are safe.
+#   token discount at the cost of minutes of latency per call (fine for this
+#   EOD pipeline). The worker heartbeats its lock, so long calls are safe.
 tiers:
-  fast:  {model: "claude-haiku-4-5", max_tokens: 2048, batch: false}
-  mid:   {model: "claude-sonnet-5",  max_tokens: 4096, batch: false}
-  deep:  {model: "claude-opus-4-8",  max_tokens: 8192, batch: false}
+  fast:  {model: "claude-haiku-4-5", max_tokens: 2048,  batch: false}
+  mid:   {model: "claude-sonnet-5",  max_tokens: 8192,  batch: false, thinking: true}
+  deep:  {model: "claude-opus-4-8",  max_tokens: 16000, batch: false, thinking: true}
 agent_tiers: {triage: fast, research: mid, forecast: deep, challenge: mid}
