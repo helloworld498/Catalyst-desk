@@ -27,7 +27,7 @@
   header .dot.ok{background:var(--good)}
   main{display:flex;height:calc(100vh - 49px)}
   #officeWrap{flex:1;display:flex;flex-direction:column;min-width:0}
-  #officeCanvas{flex:1;width:100%;min-height:0;image-rendering:pixelated;background:#111}
+  #officeCanvas{flex:1;width:100%;min-height:0;image-rendering:pixelated;background:#0d0d0d;object-fit:contain}
   #wire{height:26px;background:var(--surface);border-top:1px solid var(--grid);
         overflow:hidden;white-space:nowrap;color:var(--ink2);font-size:12px;line-height:26px}
   #wire span{display:inline-block;padding-right:60px}
@@ -128,15 +128,16 @@ const AGENT_META = {
 };
 const CAT_COLOR = {earnings:"#3987e5",guidance:"#199e70",regulatory:"#9085e9",
                    product:"#c98500",supply_chain:"#d55181",dislocation:"#e66767"};
+// Desks: cx = center x, dy = desk-slab top y. Bounding boxes derived for hits.
 const DESKS = {
-  triage:   {x:60,  y:190, w:150, h:96, label:"MAILROOM"},
-  research: {x:280, y:190, w:160, h:96, label:"RESEARCH"},
-  forecast: {x:700, y:96,  w:200, h:120, label:"FORECAST", office:true},
-  challenge:{x:520, y:330, w:160, h:96, label:"CHALLENGE"},
+  triage:   {cx:150, dy:262, w:158, label:"TRIAGE"},
+  research: {cx:388, dy:262, w:170, label:"RESEARCH"},
+  forecast: {cx:806, dy:252, w:186, label:"FORECAST", office:true},
+  challenge:{cx:400, dy:452, w:170, label:"CHALLENGE"},
 };
-const REVIEW  = {x:760, y:360, w:170, h:110, label:"YOUR OFFICE"};
-const ARCHIVE = {x:40,  y:400, w:200, h:110, label:"ARCHIVE"};
-const BOARD   = {x:420, y:60,  w:180, h:70,  label:"ACTIVE BOOK"};
+const REVIEW  = {cx:806, dy:462, w:186, label:"YOUR OFFICE"};
+const ARCHIVE = {x:44,  y:400, w:200, h:118, label:"ARCHIVE"};
+const BOARD   = {x:508, y:20,  w:196, h:78,  label:"ACTIVE BOOK"};
 const STATE_ANCHOR = {
   TRIGGERED:"triage", TRIAGED:"triage", RESEARCHING:"research",
   FORECASTED:"forecast", CHALLENGED:"challenge",
@@ -145,6 +146,7 @@ const STATE_ANCHOR = {
 };
 
 /* ---------------------------------------------------------------- state */
+const DEMO = new URLSearchParams(location.search).has("demo");
 let token = localStorage.getItem("desk_token") || "";
 let reviewer = localStorage.getItem("desk_reviewer") || "";
 let status = null, events = [], metricsData = null;
@@ -152,6 +154,120 @@ let folders = new Map();
 let panelMode = null;
 let connected = false;
 let tab = "office";
+
+/* ---------------------------------------------------------------- demo data */
+function demoData(){
+  const now = Date.now(), ago = m => new Date(now - m*60000).toISOString();
+  const call = (agent, model, caseId, lat) => ({agent, case_id:caseId, model_id:model,
+    valid:true, error:null, latency_ms:lat, input_tokens:6212, output_tokens:441,
+    knowledge_time:ago(9)});
+  const oc = (id,tk,cat,st,doc) => ({id, entity_id:"e_"+tk, primary_ticker:tk,
+    category:cat, state:st, opened_at:ago(300), trigger_document_id:doc||"doc_"+tk});
+  status = {
+    stages:{
+      triage:   {queued:0, running:0, dead:0, retrying:0, current:null,
+                 last_call:call("triage","claude-haiku-4-5",null,1180)},
+      research: {queued:1, running:1, dead:0, retrying:0,
+                 current:{payload:{case_id:"TMT-20260710-SUPPLY_CHAIN-01"}, locked_at:ago(2)},
+                 last_call:call("research","claude-sonnet-5","TMT-20260710-SUPPLY_CHAIN-01",8410)},
+      forecast: {queued:2, running:0, dead:0, retrying:0, current:null,
+                 last_call:call("forecast","claude-opus-4-8","TMT-20260709-EARNINGS-02",14350)},
+      challenge:{queued:0, running:0, dead:0, retrying:1, current:null,
+                 last_call:call("challenge","claude-sonnet-5","TMT-20260709-EARNINGS-02",6120)},
+    },
+    parse_queue:{queued:3, running:1, dead:0, retrying:0},
+    open_cases:[
+      oc("TMT-20260710-EARNINGS-01","NVDA","earnings","TRIAGED"),
+      oc("TMT-20260710-SUPPLY_CHAIN-01","TSM","supply_chain","RESEARCHING"),
+      oc("TMT-20260709-PRODUCT-01","MSFT","product","FORECASTED"),
+      oc("TMT-20260709-REGULATORY-01","META","regulatory","CHALLENGED"),
+      oc("TMT-20260709-EARNINGS-02","AMD","earnings","IN_REVIEW"),
+      oc("TMT-20260708-REGULATORY-02","GOOGL","regulatory","IN_REVIEW"),
+      oc("TMT-20260707-GUIDANCE-01","AVGO","guidance","ACTIVE"),
+      oc("TMT-20260706-EARNINGS-03","ASML","earnings","ACTIVE"),
+      oc("TMT-20260705-DISLOCATION-01","SMCI","dislocation","ACTIVE"),
+      oc("TMT-20260703-EARNINGS-04","MU","earnings","RESOLVING"),
+    ],
+    closed_cases: [
+      ["ORCL","earnings",true,.78],["CRM","guidance",true,.66],["ANET","earnings",false,.71],
+      ["QCOM","product",true,.62],["INTC","earnings",true,.31],["NFLX","earnings",false,.58],
+      ["LRCX","supply_chain",true,.74],["AAPL","product",null,null],["DDOG","earnings",true,.69],
+      ["SNOW","guidance",false,.55],["MRVL","earnings",true,.81],["KLAC","supply_chain",true,.64],
+      ["NOW","earnings",true,.72],["ARM","dislocation",false,.6],
+    ].map(([tk,cat,out,p],i)=>({id:"TMT-2026060"+i+"-X-0"+i, state:out==null?"REJECTED":"CLOSED",
+      primary_ticker:tk, category:cat, opened_at:ago(2000+i*500),
+      brier:out==null?null:+( (p-(out?1:0))**2 ).toFixed(3), probability:p, outcome:out})),
+    documents:{total:812, last_24h:14},
+  };
+  events = [
+    {case_id:"TMT-20260710-SUPPLY_CHAIN-01", event_type:"state_change", actor:"system",
+     payload:{from:"TRIAGED",to:"RESEARCHING"}, knowledge_time:ago(3)},
+    {case_id:"TMT-20260710-EARNINGS-01", event_type:"agent_output", actor:"triage",
+     payload:{material:true, entity_ids:["e_NVDA"], category:"earnings", attribution:"named",
+       summary:"8-K: Q2 results — data-center revenue above prior guidance midpoint.",
+       materiality_rationale:"Beat vs guidance midpoint with margin expansion; likely consensus-moving.",
+       suggested_questions:["Will FY guidance be raised?"]},
+     knowledge_time:ago(6)},
+    {case_id:"TMT-20260710-SUPPLY_CHAIN-01", event_type:"agent_output", actor:"research",
+     payload:{claims:[
+        {text:"CoWoS capacity to roughly double by year-end.", document_id:"doc_TSM_1",
+         quote_span:"we expect to approximately double our CoWoS capacity by the end of the year"},
+        {text:"AI accelerator demand outpacing supply through 2027.", document_id:"doc_TSM_1",
+         quote_span:"demand continues to outpace our ability to supply through next year"}],
+       kpi_table:{cowos_capacity:"~2x by YE"}, consensus_context:"Street models +60% capacity; guide implies +100%.",
+       unresolved_questions:["Packaging yield at new fab?"]},
+     knowledge_time:ago(4)},
+    {case_id:"TMT-20260709-PRODUCT-01", event_type:"agent_output", actor:"forecast",
+     payload:{contract:{question:"Will MSFT announce GA of the new agent platform before Sep 30?",
+       resolution_criteria:"Official GA announcement in a press release or event keynote.",
+       resolution_source:"Microsoft press releases", deadline:new Date(now+45*86400000).toISOString()},
+       probability:.72, abstained:false, scenarios:{ga_before:.72, delayed:.23, cancelled:.05},
+       evidence_document_ids:["doc_MSFT_1"]},
+     knowledge_time:ago(14)},
+    {case_id:"TMT-20260709-EARNINGS-02", event_type:"agent_output", actor:"challenge",
+     payload:{strongest_contrary_evidence:[
+        {text:"Client segment weakness could offset DC strength.", document_id:"doc_AMD_1",
+         quote_span:"we expect client revenue to decline sequentially"}],
+       flip_condition:"Client decline >15% q/q would negate the DC beat at the operating line.",
+       probability_adjustment_suggested:-0.06, verdict:"weakened"},
+     knowledge_time:ago(11)},
+    {case_id:"TMT-20260709-EARNINGS-02", event_type:"state_change", actor:"system",
+     payload:{from:"CHALLENGED",to:"IN_REVIEW"}, knowledge_time:ago(10)},
+    {case_id:"TMT-20260707-GUIDANCE-01", event_type:"human_review", actor:"human:aaron",
+     payload:{approved:true, note:null}, knowledge_time:ago(400)},
+    {case_id:"TMT-20260703-EARNINGS-04", event_type:"resolution_due", actor:"system",
+     payload:{contract_id:"c1"}, knowledge_time:ago(60)},
+  ];
+  metricsData = {
+    calibration:{bins:[
+      {bin:1,count:4,mean_probability:.17,event_rate:.25},
+      {bin:3,count:7,mean_probability:.36,event_rate:.29},
+      {bin:5,count:9,mean_probability:.55,event_rate:.56},
+      {bin:6,count:8,mean_probability:.66,event_rate:.75},
+      {bin:7,count:6,mean_probability:.74,event_rate:.67},
+      {bin:8,count:4,mean_probability:.86,event_rate:1.0},
+    ].map(b=>({...b, count:b.count})), pairs:38},
+    scores:{graded:38, mean_brier:.191, mean_log_score:-.54},
+    forecasts:{total:52, abstained:6, abstention_rate:.115},
+    by_category:[
+      {category:"earnings",contracts:24,graded:19,mean_brier:.18},
+      {category:"guidance",contracts:9,graded:7,mean_brier:.21},
+      {category:"regulatory",contracts:7,graded:4,mean_brier:.24},
+      {category:"product",contracts:6,graded:4,mean_brier:.17},
+      {category:"supply_chain",contracts:4,graded:3,mean_brier:.15},
+      {category:"dislocation",contracts:2,graded:1,mean_brier:.09},
+    ],
+    agents:[
+      {agent:"triage",model_id:"claude-haiku-4-5",calls:812,valid_calls:801,avg_latency_ms:1240,input_tokens:4212000,output_tokens:203000},
+      {agent:"research",model_id:"claude-sonnet-5",calls:63,valid_calls:59,avg_latency_ms:8120,input_tokens:1830000,output_tokens:96000},
+      {agent:"forecast",model_id:"claude-opus-4-8",calls:52,valid_calls:52,avg_latency_ms:14900,input_tokens:1418000,output_tokens:61000},
+      {agent:"challenge",model_id:"claude-sonnet-5",calls:52,valid_calls:50,avg_latency_ms:6900,input_tokens:1206000,output_tokens:70000},
+    ],
+    ledger:{documents:812, first_document:ago(47*1440), cases:63, contracts:52,
+      open_contracts:14, resolutions:38, agent_calls:979, ledger_days:47.3},
+  };
+  connected = true;
+}
 
 /* ---------------------------------------------------------------- net */
 async function api(path, opts={}){
@@ -165,6 +281,7 @@ async function api(path, opts={}){
   return r.json();
 }
 async function pollStatus(){
+  if(DEMO){ renderConn(); syncFolders(); return; }
   if(!token) return;
   try{
     status = await api("/status");
@@ -175,10 +292,12 @@ async function pollStatus(){
   }catch(e){ if(String(e.message)!=="auth"){connected=false;renderConn();} }
 }
 async function pollEvents(){
+  if(DEMO){ renderWire(); return; }
   if(!token) return;
   try{ events = await api("/events?limit=250"); renderWire(); }catch(e){}
 }
 async function pollMetrics(){
+  if(DEMO){ if(tab==="metrics") renderMetrics(); return; }
   if(!token) return;
   try{ metricsData = await api("/metrics"); if(tab==="metrics") renderMetrics(); }catch(e){}
 }
@@ -199,7 +318,8 @@ document.getElementById("setupGo").onclick = ()=>{
   pollStatus(); pollEvents(); pollMetrics();
 };
 document.getElementById("gear").onclick = ()=>showSetup("");
-if(!token) showSetup("");
+if(!token && !DEMO) showSetup("");
+if(DEMO){ demoData(); reviewer = reviewer || "demo"; }
 
 /* ---------------------------------------------------------------- tabs */
 function setTab(t){
@@ -214,8 +334,9 @@ document.getElementById("tabOffice").onclick = ()=>setTab("office");
 document.getElementById("tabMetrics").onclick = ()=>setTab("metrics");
 
 function renderConn(){
-  document.getElementById("conn").innerHTML =
-    `<span class="dot ${connected?"ok":""}"></span> ${connected?"live":"offline"}`;
+  document.getElementById("conn").innerHTML = DEMO
+    ? `<span class="dot" style="background:var(--warning)"></span> demo data`
+    : `<span class="dot ${connected?"ok":""}"></span> ${connected?"live":"offline"}`;
 }
 setInterval(()=>{document.getElementById("clock").textContent =
   new Date().toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"});},1000);
@@ -227,50 +348,195 @@ const W=960, H=540;
 cv.width = W; cv.height = H;
 cx.imageSmoothingEnabled = false;
 
-function px(x,y,w,h,c){ cx.fillStyle=c; cx.fillRect(x|0,y|0,w,h); }
-function label(text,x,y,color){ cx.fillStyle=color||"#898781"; cx.font="9px monospace"; cx.fillText(text,x,y); }
+const C = {                         // modern office palette
+  wallTop:"#b7bec9", wallLow:"#a7aeba", wainscot:"#8a93a1", baseboard:"#6a7280",
+  floorA:"#747a84", floorB:"#70767f", floorAccent:"#6c7b8b", grout:"#6b717b",
+  deskTop:"#eceef1", deskEdge:"#c6cbd3", deskPanel:"#dde0e6", deskShade:"#c9cdd5",
+  leg:"#3b4048", chair:"#2e3239", chairHi:"#3d424b",
+  monitor:"#15181e", monitorHi:"#242933", screenGlow:"#1c2b3f",
+  outline:"#181b20", shadow:"rgba(10,12,16,0.28)",
+  glass:"rgba(196,224,240,0.30)", glassFrame:"#9fb2bf", glassGlint:"rgba(255,255,255,0.35)",
+  paper:"#f2f3f0", folder:"#e3c26b", folderHi:"#efd58c", folderShade:"#c7a34e",
+};
 
-function drawPerson(x, y, meta, state, t){
-  const bob = state==="working" ? Math.sin(t/120)*1.5 : Math.sin(t/900)*0.6;
-  y += bob;
-  px(x+3,y-22,10,5,meta.hair);
-  px(x+3,y-18,10,8,"#e8b88a");
-  if(Math.floor(t/2600)%4!==0){ px(x+5,y-15,2,2,"#222"); px(x+9,y-15,2,2,"#222"); }
-  px(x+2,y-10,12,12,meta.shirt);
-  px(x+2,y+2,5,8,"#33333a"); px(x+9,y+2,5,8,"#33333a");
-  if(state==="working"){
-    const a = Math.sin(t/90)>0?1:0;
-    px(x-1,y-6+a,3,3,"#e8b88a"); px(x+14,y-6-a,3,3,"#e8b88a");
-    bubble(x+18,y-32,"…","#c3c2b7");
+function px(x,y,w,h,c){ cx.fillStyle=c; cx.fillRect(x|0,y|0,w,h); }
+function label(text,x,y,color){ cx.fillStyle=color||"#9aa3ad"; cx.font="10px monospace"; cx.fillText(text,x,y); }
+function shadowEllipse(x,y,w,h){ cx.fillStyle=C.shadow; cx.beginPath();
+  cx.ellipse(x,y,w,h,0,0,7); cx.fill(); }
+
+/* ---- sprite system: string-map pixel people, unit=2px, outlined ---- */
+const U = 2;
+const BODY_ROWS = [
+  "....hhhhh....",
+  "..hhhhhhhhh..",
+  "..hhhhhhhhh..",
+  "..hsssssssh..",
+  "..sssssssss..",
+  "..sEEsssEEs..",
+  "..sssssssss..",
+  "...sssssss...",
+  "....sssss....",
+  "....sssss....",
+  "..jjwwtwwjj..",
+  ".jjjwwtwwjjj.",
+  ".jjjwwtwwjjj.",
+  ".jjjwwtwwjjj.",
+  ".sjjwwtwwjjs.",
+  ".jjjjjjjjjjj.",
+  ".jjjjjjjjjjj.",
+  "..jjjjjjjjj..",
+];
+const HAIR_VARIANTS = {
+  short: null,                                       // BODY_ROWS as-is
+  part:  ["....hhhhh....","..hhhhhhhhh..","..hhhhhhsss..","..hssssssss.."],
+  bald:  [".............","...hh...hh...","..hsssssssh..","..sssssssss.."],
+  long:  ["....hhhhh....","..hhhhhhhhh..",".hhhhhhhhhhh.",".hhssssssshh."],
+};
+const PEOPLE = {
+  triage:   {skin:"#e8b88a", hair:"#5a3d22", tie:"#3987e5", variant:"short"},
+  research: {skin:"#c68e5f", hair:"#20242b", tie:"#199e70", variant:"part"},
+  forecast: {skin:"#e8c39a", hair:"#b9bfc7", tie:"#c98500", variant:"bald", glasses:true},
+  challenge:{skin:"#8d5a3b", hair:"#141519", tie:"#e66767", variant:"long"},
+  you:      {skin:"#e8b88a", hair:"#3a2e22", tie:"#52515e", variant:"short"},
+};
+function spriteRows(p){
+  const rows = BODY_ROWS.slice();
+  const v = HAIR_VARIANTS[p.variant];
+  if(v) for(let i=0;i<4;i++) rows[i]=v[i];
+  return rows;
+}
+function drawSprite(xc, yTop, p, t, state){
+  const rows = spriteRows(p);
+  const blink = Math.floor(t/2900)%5===0;
+  const x0 = xc - Math.floor(rows[0].length*U/2);
+  const cells = [];
+  for(let r=0;r<rows.length;r++)
+    for(let cI=0;cI<rows[r].length;cI++){
+      const ch = rows[r][cI]; if(ch===".") continue;
+      cells.push([cI,r,ch]);
+    }
+  // outline pass
+  cx.fillStyle=C.outline;
+  for(const [cI,r] of cells){
+    cx.fillRect(x0+cI*U-1, yTop+r*U-1, U+2, U+2);
   }
-  else if(state==="blocked") bubble(x+18,y-32,"?","#fab219");
-  else if(state==="error")   bubble(x+18,y-32,"!","#e66767");
+  // color pass
+  for(const [cI,r,ch] of cells){
+    let col;
+    if(ch==="h") col=p.hair;
+    else if(ch==="s") col=p.skin;
+    else if(ch==="E") col= blink ? p.skin : "#1c1e24";
+    else if(ch==="j") col= (cI<4) ? "#343945" : "#2b2f3a";     // jacket w/ lapel shading
+    else if(ch==="w") col="#f4f5f7";
+    else if(ch==="t") col=p.tie;
+    else col="#000";
+    cx.fillRect(x0+cI*U, yTop+r*U, U, U);
+    cx.fillStyle=col; cx.fillRect(x0+cI*U, yTop+r*U, U, U);
+  }
+  if(p.glasses){
+    cx.strokeStyle="#22252c"; cx.lineWidth=1;
+    cx.strokeRect(x0+2*U+.5, yTop+5*U-1.5, 3*U-1, 2*U);   // lenses around the eyes
+    cx.strokeRect(x0+8*U+.5, yTop+5*U-1.5, 3*U-1, 2*U);
+    px(x0+5*U, yTop+5*U, 3*U, 1, "#22252c");               // bridge
+  }
+  // typing hands
+  if(state==="working"){
+    const a = Math.sin(t/95)>0 ? 0 : 1;
+    px(x0+1*U, yTop+14*U+a*2, U, U, p.skin);
+    px(x0+11*U, yTop+14*U+(1-a)*2, U, U, p.skin);
+  } else {
+    px(x0+1*U, yTop+14*U, U, U, p.skin);
+    px(x0+11*U, yTop+14*U, U, U, p.skin);
+  }
 }
 function bubble(x,y,ch,color){
-  px(x,y,16,14,"#0b0b0b");
-  cx.strokeStyle=color; cx.strokeRect(x+.5,y+.5,16,14);
-  cx.fillStyle=color; cx.font="bold 10px monospace"; cx.fillText(ch,x+6,y+11);
+  cx.fillStyle=C.outline; cx.fillRect(x-1,y-1,22,18);
+  cx.fillStyle="#fbfbf8"; cx.fillRect(x,y,20,16);
+  px(x+4,y+16,4,3,"#fbfbf8"); px(x+3,y+16,1,3,C.outline); px(x+8,y+16,1,3,C.outline);
+  cx.fillStyle=color; cx.font="bold 11px monospace"; cx.fillText(ch, x+7, y+12);
 }
-function drawDesk(d){
-  if(d.office){ px(d.x-10,d.y-34,d.w+20,6,"#3a3a38"); px(d.x-10,d.y-34,6,d.h+50,"#3a3a38"); }
-  px(d.x,d.y+30,d.w,10,"#6b4b2a");
-  px(d.x+4,d.y+40,6,26,"#4c3016"); px(d.x+d.w-10,d.y+40,6,26,"#4c3016");
-  px(d.x+d.w-46,d.y+12,26,18,"#181c22");
-  px(d.x+d.w-44,d.y+14,22,13,"#26456e");
-  px(d.x+d.w-38,d.y+30,10,3,"#333");
-  label(d.label, d.x, d.y-6);
+
+/* ---- furniture pieces ---- */
+function deskBounds(d){ return {x:d.cx-d.w/2-14, y:d.dy-78, w:d.w+28, h:118}; }
+function drawWorkstation(d, personKey, state, t, opts={}){
+  const x = d.cx - d.w/2, y = d.dy;
+  const bob = state==="working" ? Math.sin(t/130)*1 : Math.sin(t/1100)*0.5;
+  // chair back behind person
+  px(d.cx-16, y-40, 32, 36, C.outline);
+  px(d.cx-15, y-39, 30, 34, C.chair);
+  px(d.cx-15, y-39, 30, 3, C.chairHi);
+  // person (torso, jacket hem meets the slab)
+  drawSprite(d.cx, y-38+bob, PEOPLE[personKey], t, state);
+  // desk shadow + slab + modesty panel + legs
+  shadowEllipse(d.cx, y+40, d.w/2+8, 7);
+  px(x-2, y-2, d.w+4, 12, C.outline);
+  px(x, y, d.w, 8, C.deskTop);
+  px(x, y+8, d.w, 2, C.deskEdge);
+  px(x+6, y+10, d.w-12, 24, C.deskPanel);
+  px(x+6, y+10, d.w-12, 3, C.deskShade);
+  px(x+8, y+34, 6, 8, C.leg); px(x+d.w-14, y+34, 6, 8, C.leg);
+  // monitor(s), back to viewer, feet on the slab
+  const mons = opts.dual ? [d.cx-46, d.cx+18] : [d.cx+20];
+  for(const mx of mons){
+    px(mx-1, y-23, 30, 20, C.outline);
+    px(mx, y-22, 28, 18, C.monitor);
+    px(mx, y-22, 28, 3, C.monitorHi);
+    px(mx+11, y-4, 6, 3, C.monitor);
+    px(mx+7, y-1, 14, 2, C.outline);
+  }
+  // coffee mug in persona color, right end of the desk
+  px(d.cx+d.w/2-24, y-6, 6, 6, PEOPLE[personKey].tie);
+  px(d.cx+d.w/2-18, y-4, 2, 3, PEOPLE[personKey].tie);
+  // label chip
+  const lw = d.label.length*6+14;
+  px(d.cx-lw/2, y+46, lw, 14, "#14161c");
+  px(d.cx-lw/2, y+58, lw, 2, PEOPLE[personKey].tie);
+  cx.fillStyle="#c9cfd8"; cx.font="9px monospace";
+  cx.fillText(d.label, d.cx-lw/2+7, y+56);
+  // status bubble
+  if(state==="working") bubble(d.cx+18, y-64, "…", "#5a6270");
+  else if(state==="blocked") bubble(d.cx+18, y-64, "?", "#c98500");
+  else if(state==="error") bubble(d.cx+18, y-64, "!", "#d03b3b");
+  // queue chips
+  const s = status && status.stages[personKey];
+  if(s && (s.queued||s.dead)){
+    let tx = d.cx-d.w/2;
+    if(s.queued){ chip(tx, y+64, s.queued+" queued", "#3d4450"); tx += (String(s.queued).length+8)*6; }
+    if(s.dead) chip(tx, y+64, s.dead+" dead", "#7a2f2f");
+  }
+}
+function chip(x,y,text,bg){
+  const w = text.length*6+10;
+  px(x,y,w,13,bg); cx.fillStyle="#e8eaee"; cx.font="9px monospace"; cx.fillText(text,x+5,y+10);
 }
 function drawFolder(f){
   const c = f.case_ || {};
-  px(f.x, f.y-3, 7, 3, "#d8b64a");
-  px(f.x, f.y, 16, 11, "#d8b64a");
-  px(f.x, f.y+9, 16, 2, CAT_COLOR[c.category]||"#888");
-  if(f.hover){ cx.fillStyle="#fff"; cx.font="9px monospace";
-    cx.fillText((c.primary_ticker||c.id||"?"), f.x-2, f.y-8); }
+  shadowEllipse(f.x+9, f.y+13, 9, 3);
+  px(f.x-1, f.y-4, 9, 15, C.outline); px(f.x-1, f.y-1, 20, 12, C.outline);
+  px(f.x, f.y-3, 7, 3, C.folderHi);
+  px(f.x, f.y, 18, 10, C.folder);
+  px(f.x, f.y, 18, 2, C.folderHi);
+  px(f.x, f.y+8, 18, 2, C.folderShade);
+  px(f.x, f.y+10, 18, 2, CAT_COLOR[c.category]||"#888");
+  if(f.hover){
+    const tk = c.primary_ticker||"?"; const w=tk.length*7+10;
+    px(f.x+9-w/2, f.y-20, w, 14, "#14161c");
+    cx.fillStyle="#fff"; cx.font="bold 10px monospace"; cx.fillText(tk, f.x+9-w/2+5, f.y-9);
+  }
 }
-function plant(x,y){ px(x+4,y+12,8,8,"#7a3b2e"); px(x,y,6,12,"#1f7a33");
-                     px(x+6,y-4,5,14,"#2a9c44"); px(x+11,y+2,5,10,"#1f7a33"); }
-function trayRect(){ return {x:REVIEW.x+100, y:REVIEW.y+44, w:56, h:40}; }
+function plant(x,y,big){
+  const s = big?1.4:1;
+  shadowEllipse(x+8*s, y+26*s, 10*s, 3);
+  px(x+3*s, y+16*s, 10*s, 10*s, C.outline);
+  px(x+4*s, y+17*s, 8*s, 8*s, "#8a6248");
+  px(x+4*s, y+17*s, 8*s, 2*s, "#9d7256");
+  cx.fillStyle="#2e7d46";
+  px(x+1*s, y+2*s, 5*s, 14*s, "#2e7d46");
+  px(x+6*s, y-2*s, 5*s, 18*s, "#3c9a58");
+  px(x+11*s, y+3*s, 4*s, 13*s, "#287040");
+  px(x+7*s, y-5*s, 3*s, 6*s, "#46ad64");
+}
+function trayRect(){ return {x:REVIEW.cx-88, y:REVIEW.dy-24, w:44, h:26}; }
 function stageState(agent){
   const s = status && status.stages[agent];
   if(!s) return "idle";
@@ -281,48 +547,194 @@ function stageState(agent){
 }
 function openByState(st){ return (status?status.open_cases:[]).filter(c=>c.state===st); }
 
-function drawScene(t){
-  cx.clearRect(0,0,W,H);
-  px(0,0,W,H,"#23211d");
-  for(let i=0;i<W;i+=48) px(i,0,1,H,"#26241f");
-  px(0,0,W,52,"#2e2c28");
-  px(60,8,90,36,"#101418"); px(64,12,82,28,"#1c3350");
-  cx.strokeStyle="#c3c2b7"; cx.beginPath(); cx.arc(220,26,12,0,7); cx.stroke();
-  const now=new Date(), a=(now.getHours()%12+now.getMinutes()/60)/12*Math.PI*2-Math.PI/2;
-  cx.beginPath(); cx.moveTo(220,26); cx.lineTo(220+Math.cos(a)*7,26+Math.sin(a)*7); cx.stroke();
-  px(BOARD.x,BOARD.y,BOARD.w,BOARD.h,"#5a4630"); px(BOARD.x+3,BOARD.y+3,BOARD.w-6,BOARD.h-6,"#7a6040");
-  label("ACTIVE BOOK",BOARD.x+4,BOARD.y-4);
-  px(330,60,26,34,"#444"); px(334,66,18,10,"#111"); px(338,84,10,8,"#c98500");
-  label("coffee",326,108);
-  plant(250,320); plant(920,300); plant(660,470); plant(30,120);
-  for(const ag of AGENTS){
-    const d=DESKS[ag];
-    drawDesk(d);
-    drawPerson(d.x+28, d.y+22, AGENT_META[ag], stageState(ag), t + ag.length*137);
-    const s = status && status.stages[ag];
-    if(s && (s.queued||s.dead)){
-      cx.fillStyle = s.dead ? "#e66767" : "#c3c2b7"; cx.font="9px monospace";
-      cx.fillText([s.queued?s.queued+" queued":null, s.dead?s.dead+" dead":null]
-        .filter(Boolean).join(" · "), d.x, d.y+56);
+function drawWindow(x,y,w,h){
+  px(x-3,y-3,w+6,h+6,"#dfe3e8"); px(x-1,y-1,w+2,h+2,"#8b95a2");
+  px(x,y,w,h*0.45,"#a9cade"); px(x,y+h*0.45,w,h*0.3,"#bcd7e6");
+  // skyline silhouette
+  cx.fillStyle="#7488a0";
+  let sx = x;
+  const heights=[18,26,14,30,20,24,16,28];
+  let k=0;
+  while(sx < x+w-8){
+    const bw = 12+(k*7)%14, bh = heights[k%heights.length];
+    cx.fillRect(sx, y+h-bh, Math.min(bw, x+w-sx), bh);
+    // lit windows
+    cx.fillStyle="#d8e6ef";
+    for(let wy=y+h-bh+3; wy<y+h-4; wy+=6)
+      for(let wx=sx+2; wx<Math.min(sx+bw,x+w)-3; wx+=6)
+        if((wx+wy+k)%3===0) cx.fillRect(wx,wy,2,3);
+    cx.fillStyle="#7488a0";
+    sx += bw+2; k++;
+  }
+  px(x+w/2-1, y, 2, h, "#dfe3e8");     // mullions
+  px(x, y+h/2-1, w, 2, "#dfe3e8");
+}
+function drawWall(){
+  px(0,0,W,88,C.wallTop);
+  px(0,88,W,26,C.wainscot);
+  for(let i=0;i<W;i+=8) px(i,88,4,26,"#828b99");   // wainscot slats
+  px(0,112,W,6,C.baseboard);
+  drawWindow(36,14,150,78);
+  drawWindow(210,14,150,78);
+  // door
+  px(404,10,72,108,"#d4d8de"); px(408,14,64,104,"#41464f");
+  px(410,16,60,100,"#4a505a"); px(414,20,52,44,"#41464f");
+  px(462,66,5,8,"#c9ced6");
+  // whiteboard: the ACTIVE BOOK
+  px(BOARD.x-4,BOARD.y-4,BOARD.w+8,BOARD.h+8,"#cfd4da");
+  px(BOARD.x,BOARD.y,BOARD.w,BOARD.h,"#f4f6f7");
+  px(BOARD.x,BOARD.y+BOARD.h,BOARD.w,4,"#b9bfc7");
+  cx.fillStyle="#5a6270"; cx.font="bold 10px monospace";
+  cx.fillText("ACTIVE BOOK", BOARD.x+8, BOARD.y+14);
+  px(BOARD.x+8, BOARD.y+17, 70, 1, "#3987e5");
+  // clock
+  cx.fillStyle="#f2f4f6"; cx.beginPath(); cx.arc(742,40,14,0,7); cx.fill();
+  cx.strokeStyle="#41464f"; cx.lineWidth=2; cx.beginPath(); cx.arc(742,40,14,0,7); cx.stroke();
+  const now=new Date();
+  const ah=(now.getHours()%12+now.getMinutes()/60)/12*Math.PI*2-Math.PI/2;
+  const am=now.getMinutes()/60*Math.PI*2-Math.PI/2;
+  cx.strokeStyle="#2b2f38"; cx.lineWidth=2;
+  cx.beginPath(); cx.moveTo(742,40); cx.lineTo(742+Math.cos(ah)*7,40+Math.sin(ah)*7); cx.stroke();
+  cx.lineWidth=1;
+  cx.beginPath(); cx.moveTo(742,40); cx.lineTo(742+Math.cos(am)*11,40+Math.sin(am)*11); cx.stroke();
+  // wall art
+  px(776,26,44,34,"#cfd4da"); px(779,29,38,28,"#20242b");
+  px(782,44,10,10,"#3987e5"); px(794,36,12,16,"#199e70"); px(807,42,7,12,"#c98500");
+  // motivational poster
+  px(838,28,54,34,"#cfd4da"); px(841,31,48,28,"#f4f6f7");
+  cx.fillStyle="#5a6270"; cx.font="bold 9px monospace"; cx.fillText("GRADED.",846,49);
+}
+function drawFloor(){
+  const T=40;
+  for(let ty=118; ty<H; ty+=T)
+    for(let txx=0; txx<W; txx+=T){
+      const i=txx/T, j=(ty-118)/T;
+      let col = (i+j)%2 ? C.floorA : C.floorB;
+      if((i*7+j*13)%17===0) col = C.floorAccent;
+      px(txx,ty,T,T,col);
+      px(txx,ty,T,1,C.grout); px(txx,ty,1,T,C.grout);
+    }
+}
+function drawGlassV(x,y0,y1){
+  px(x,y0,4,y1-y0,C.glassFrame);
+  cx.fillStyle=C.glass; cx.fillRect(x+4,y0,10,y1-y0);
+  for(let gy=y0; gy<y1; gy+=56) px(x,gy,14,3,C.glassFrame);
+  cx.fillStyle=C.glassGlint;
+  for(let gy=y0+8; gy<y1-16; gy+=42) cx.fillRect(x+6,gy,3,20);
+}
+function drawGlassH(x0,x1,y){
+  px(x0,y,x1-x0,4,C.glassFrame);
+  cx.fillStyle=C.glass; cx.fillRect(x0,y+4,x1-x0,12);
+  for(let gx=x0; gx<x1; gx+=56) px(gx,y,3,16,C.glassFrame);
+  px(x0,y+16,x1-x0,2,"rgba(20,24,30,0.25)");
+}
+function drawWaterCooler(x,y){
+  shadowEllipse(x+11,y+46,13,4);
+  px(x-1,y+14,24,32,C.outline); px(x,y+15,22,30,"#dfe3e8");
+  px(x+2,y+17,18,4,"#c6cbd3");
+  px(x+2,y-2,18,18,C.outline); px(x+3,y-1,16,16,"#b7d7ea");
+  px(x+5,y+1,5,10,"#dcedf6");
+  px(x+4,y+24,6,4,"#3987e5"); px(x+12,y+24,6,4,"#e66767");
+}
+function drawCoffee(x,y){
+  shadowEllipse(x+20,y+40,22,4);
+  px(x-1,y+9,42,30,C.outline); px(x,y+10,40,28,"#8a93a1");
+  px(x,y+10,40,4,"#9aa3b0");
+  px(x+4,y-12,20,22,C.outline); px(x+5,y-11,18,20,"#2b2f3a");
+  px(x+7,y-7,14,6,"#12141a");
+  px(x+10,y+2,6,6,"#e8eaee");
+  px(x+28,y+2,8,7,"#c98500"); px(x+36,y+3,2,4,"#c98500");
+}
+function drawArchiveCabinets(){
+  const a=ARCHIVE;
+  shadowEllipse(a.x+a.w/2, a.y+a.h-4, a.w/2+6, 6);
+  for(const off of [0, a.w/2+2]){
+    const cw=a.w/2-2;
+    px(a.x+off-1, a.y-1, cw+2, a.h-14, C.outline);
+    px(a.x+off, a.y, cw, a.h-16, "#5b6270");
+    px(a.x+off, a.y, cw, 4, "#6b7280");
+    for(let dI=0; dI<3; dI++){
+      const dy = a.y+10+dI*32;
+      px(a.x+off+6, dy, cw-12, 24, "#4c525e");
+      px(a.x+off+6, dy, cw-12, 3, "#565d6b");
+      px(a.x+off+cw/2-10, dy+10, 20, 4, "#7c8492");
     }
   }
-  px(REVIEW.x-8,REVIEW.y-30,REVIEW.w+16,5,"#3a3a38");
-  drawDesk(REVIEW);
-  drawPerson(REVIEW.x+30, REVIEW.y+22, {shirt:"#52514e",hair:"#2c2018"},
-             openByState("IN_REVIEW").length?"blocked":"idle", t);
-  const tray = trayRect();
-  px(tray.x,tray.y,tray.w,tray.h,"#33312c");
-  cx.strokeStyle="#52514e"; cx.strokeRect(tray.x+.5,tray.y+.5,tray.w,tray.h);
-  label("IN REVIEW",tray.x,tray.y-4);
-  px(ARCHIVE.x,ARCHIVE.y,ARCHIVE.w,ARCHIVE.h,"#3c3a35");
-  px(ARCHIVE.x+4,ARCHIVE.y+6,ARCHIVE.w-8,26,"#4a4842");
-  px(ARCHIVE.x+4,ARCHIVE.y+38,ARCHIVE.w-8,26,"#4a4842");
-  px(ARCHIVE.x+4,ARCHIVE.y+70,ARCHIVE.w-8,26,"#4a4842");
-  label("ARCHIVE (graded)",ARCHIVE.x,ARCHIVE.y-4);
+  cx.fillStyle="#9aa3ad"; cx.font="10px monospace";
+  cx.fillText("ARCHIVE — graded", a.x, a.y-26);
+  px(a.x, a.y-24, 52, 1, "#0ca30c");
   drawArchiveTabs();
+}
+function drawArchiveTabs(){
+  const closed = status ? status.closed_cases : [];
+  closed.slice(0,24).forEach((c,i)=>{
+    const col = i%12, row = Math.floor(i/12);
+    let color = "#7d838d";
+    if(c.state==="CLOSED" && c.probability!=null && c.outcome!=null)
+      color = ((c.probability>0.5)===c.outcome) ? "#12a838" : "#d03b3b";
+    px(ARCHIVE.x+8+col*16, ARCHIVE.y-18+row*9, 12, 7, C.outline);
+    px(ARCHIVE.x+9+col*16, ARCHIVE.y-17+row*9, 10, 5, color);
+  });
+}
+function drawMailShelf(){
+  const x=44, y=214;
+  shadowEllipse(x+18,y+52,20,4);
+  px(x-1,y-1,38,52,C.outline); px(x,y,36,50,"#8a93a1");
+  px(x,y,36,3,"#9aa3b0");
+  px(x+3,y+6,30,12,"#454b55"); px(x+3,y+22,30,12,"#454b55"); px(x+3,y+38,30,9,"#454b55");
   const pq = status ? (status.parse_queue.queued+status.parse_queue.running) : 0;
-  for(let i=0;i<Math.min(pq,8);i++) px(DESKS.triage.x-26, DESKS.triage.y+30-i*5, 18, 4, "#e9e4d0");
-  if(pq) label(pq+" docs", DESKS.triage.x-34, DESKS.triage.y+46);
+  for(let i=0;i<Math.min(pq,6);i++){
+    px(x+5+(i%3)*9, y+8+Math.floor(i/3)*16, 8, 9, C.paper);
+    px(x+5+(i%3)*9, y+11+Math.floor(i/3)*16, 8, 1, "#b9bfc7");
+  }
+  if(pq) chip(x-4, y-18, pq+" docs", "#3d4450");
+}
+function drawReviewTray(){
+  const tr = trayRect();
+  shadowEllipse(tr.x+tr.w/2, tr.y+tr.h+2, tr.w/2+2, 3);
+  px(tr.x-1, tr.y-1, tr.w+2, tr.h+2, C.outline);
+  px(tr.x, tr.y, tr.w, tr.h, "#454b55");
+  px(tr.x+2, tr.y+2, tr.w-4, tr.h-4, "#353a43");
+  const n = openByState("IN_REVIEW").length;
+  for(let i=0;i<Math.min(n,4);i++)
+    px(tr.x+4, tr.y+tr.h-6-i*4, tr.w-8, 3, C.paper);
+  chip(tr.x-10, tr.y+tr.h+6, "IN REVIEW", "#3d4450");
+}
+function drawMeetingTable(x,y){
+  shadowEllipse(x,y+16,34,6);
+  for(const ox of [-46,32]){                      // chairs clear of the tabletop
+    px(x+ox-1,y-8,16,24,C.outline);
+    px(x+ox,y-7,14,22,C.chair); px(x+ox,y-7,14,3,C.chairHi);
+    px(x+ox+2,y+15,10,3,C.outline);
+  }
+  px(x-4,y+8,8,10,C.outline); px(x-3,y+9,6,9,C.leg);   // pedestal first
+  cx.fillStyle=C.outline; cx.beginPath(); cx.ellipse(x,y,30,14,0,0,7); cx.fill();
+  cx.fillStyle=C.deskTop; cx.beginPath(); cx.ellipse(x,y,28,13,0,0,7); cx.fill();
+  cx.fillStyle=C.deskEdge; cx.beginPath(); cx.ellipse(x,y+2,24,9,0,0,7); cx.fill();
+  cx.fillStyle=C.deskTop; cx.beginPath(); cx.ellipse(x,y-1,23,9,0,0,7); cx.fill();
+  px(x-14,y-4,11,7,"#fbfbf9"); px(x-14,y-4,11,1,"#c6cbd3"); px(x-14,y+2,11,1,"#d8dce1");
+  px(x+4,y-5,9,7,"#fbfbf9");  px(x+4,y-5,9,1,"#c6cbd3");
+  px(x+6,y-3,5,1,"#3987e5"); px(x+6,y-1,5,1,"#8b95a2");  // tiny chart on the page
+}
+function drawScene(t){
+  cx.clearRect(0,0,W,H);
+  drawWall();
+  drawFloor();
+  drawGlassV(652,118,336);                       // corner-office partition
+  plant(16,128); plant(376,132); plant(918,470,true); plant(250,470);
+  drawMeetingTable(586,316);
+  drawWaterCooler(896,86);
+  drawArchiveCabinets();
+  drawMailShelf();
+  drawWorkstation(DESKS.triage,   "triage",   stageState("triage"),   t+137);
+  drawWorkstation(DESKS.research, "research", stageState("research"), t+911, {dual:true});
+  drawWorkstation(DESKS.forecast, "forecast", stageState("forecast"), t+53);
+  drawGlassH(652,960,336);
+  drawWorkstation(DESKS.challenge,"challenge",stageState("challenge"),t+499);
+  drawWorkstation(REVIEW, "you",
+    openByState("IN_REVIEW").length?"blocked":"idle", t+263);
+  drawReviewTray();
+  drawCoffee(560,430);
   for(const f of folders.values()){
     f.x += (f.tx-f.x)*0.12; f.y += (f.ty-f.y)*0.12;
     drawFolder(f);
@@ -330,11 +742,11 @@ function drawScene(t){
 }
 function anchorFor(c, idx){
   const a = STATE_ANCHOR[c.state];
-  if(a==="review"){ const t=trayRect(); return {x:t.x+6, y:t.y+26-idx*5}; }
-  if(a==="board"){ return {x:BOARD.x+12+(idx%6)*28, y:BOARD.y+14+Math.floor(idx/6)*24}; }
-  if(a==="archive"){ return {x:ARCHIVE.x+150, y:ARCHIVE.y+14+(idx%10)*9}; }
+  if(a==="review"){ const tr=trayRect(); return {x:tr.x+4+(idx%2)*12, y:tr.y-4-Math.floor(idx/2)*5}; }
+  if(a==="board"){ return {x:BOARD.x+12+(idx%7)*26, y:BOARD.y+26+Math.floor(idx/7)*24}; }
+  if(a==="archive"){ return {x:ARCHIVE.x+14+(idx%7)*26, y:ARCHIVE.y+8}; }
   const d = DESKS[a] || DESKS.triage;
-  return {x:d.x+8+(idx%4)*22, y:d.y+16-Math.floor(idx/4)*7};
+  return {x:d.cx-d.w/2+10+(idx%3)*24, y:d.dy-10-Math.floor(idx/3)*6};
 }
 function syncFolders(){
   if(!status) return;
@@ -346,20 +758,10 @@ function syncFolders(){
     const idx = byAnchor[key].length; byAnchor[key].push(c.id);
     const p = anchorFor(c, idx);
     let f = folders.get(c.id);
-    if(!f){ f = {x:DESKS.triage.x-30, y:DESKS.triage.y+20, tx:p.x, ty:p.y}; folders.set(c.id,f); }
+    if(!f){ f = {x:436, y:120, tx:p.x, ty:p.y}; folders.set(c.id,f); }  // enter via door
     f.tx=p.x; f.ty=p.y; f.case_=c; seen.add(c.id);
   }
   for(const id of [...folders.keys()]) if(!seen.has(id)) folders.delete(id);
-}
-function drawArchiveTabs(){
-  const closed = status ? status.closed_cases : [];
-  closed.slice(0,36).forEach((c,i)=>{
-    const col = i%12, row = Math.floor(i/12);
-    let color = "#6b6a64";
-    if(c.state==="CLOSED" && c.probability!=null && c.outcome!=null)
-      color = ((c.probability>0.5)===c.outcome) ? "#0ca30c" : "#d03b3b";
-    px(ARCHIVE.x+10+col*15, ARCHIVE.y+10+row*32, 10, 18, color);
-  });
 }
 let t0 = performance.now();
 (function loop(now){ if(tab==="office") drawScene(now-t0); requestAnimationFrame(loop); })(t0);
@@ -369,10 +771,11 @@ cv.addEventListener("mousemove", e=>{
   const p = canvasPoint(e);
   let hoverAny=false;
   for(const f of folders.values()){
-    f.hover = p.x>=f.x-4&&p.x<=f.x+20&&p.y>=f.y-10&&p.y<=f.y+14;
+    f.hover = p.x>=f.x-4&&p.x<=f.x+22&&p.y>=f.y-10&&p.y<=f.y+16;
     if(f.hover) hoverAny=true;
   }
-  cv.style.cursor = hoverAny||hitDesk(p)||hitTray(p)||hitArchive(p) ? "pointer":"default";
+  cv.style.cursor = hoverAny||hitDesk(p)||hitTray(p)||hitArchive(p)||hitReview(p)
+    ? "pointer":"default";
 });
 cv.addEventListener("click", e=>{
   const p = canvasPoint(e);
@@ -380,21 +783,26 @@ cv.addEventListener("click", e=>{
   if(hitTray(p)) { openTrayPanel(); return; }
   if(hitArchive(p)) { openArchivePanel(); return; }
   const d = hitDesk(p); if(d){ openDeskPanel(d); return; }
+  if(hitReview(p)) { openTrayPanel(); return; }
   closePanel();
 });
 function canvasPoint(e){
+  // object-fit:contain letterboxing — map client coords to the drawn area
   const r = cv.getBoundingClientRect();
-  return {x:(e.clientX-r.left)*W/r.width, y:(e.clientY-r.top)*H/r.height};
+  const scale = Math.min(r.width/W, r.height/H);
+  const ox = (r.width - W*scale)/2, oy = (r.height - H*scale)/2;
+  return {x:(e.clientX-r.left-ox)/scale, y:(e.clientY-r.top-oy)/scale};
 }
+function inBox(p,b){ return p.x>=b.x&&p.x<=b.x+b.w&&p.y>=b.y&&p.y<=b.y+b.h; }
 function hitDesk(p){
-  for(const a of AGENTS){ const d=DESKS[a];
-    if(p.x>=d.x-10&&p.x<=d.x+d.w+10&&p.y>=d.y-34&&p.y<=d.y+d.h) return a; }
+  for(const a of AGENTS) if(inBox(p, deskBounds(DESKS[a]))) return a;
   return null;
 }
+function hitReview(p){ return inBox(p, deskBounds(REVIEW)); }
 function hitTray(p){ const t=trayRect();
-  return p.x>=t.x&&p.x<=t.x+t.w&&p.y>=t.y-10&&p.y<=t.y+t.h; }
+  return inBox(p, {x:t.x-4, y:t.y-14, w:t.w+8, h:t.h+18}); }
 function hitArchive(p){
-  return p.x>=ARCHIVE.x&&p.x<=ARCHIVE.x+ARCHIVE.w&&p.y>=ARCHIVE.y&&p.y<=ARCHIVE.y+ARCHIVE.h; }
+  return inBox(p, {x:ARCHIVE.x, y:ARCHIVE.y-30, w:ARCHIVE.w, h:ARCHIVE.h+30}); }
 
 /* ---------------------------------------------------------------- side panel */
 const esc = s => String(s??"").replace(/[&<>"']/g, m =>
@@ -483,7 +891,14 @@ function renderDecision(agent, p){
 async function openCasePanel(caseId){
   panelMode = {type:"case", key:caseId};
   let d;
-  try{ d = await api("/cases/"+encodeURIComponent(caseId)); }catch(e){ return; }
+  if(DEMO){
+    const c = (status.open_cases.concat(status.closed_cases)).find(x=>x.id===caseId) || {};
+    d = {case:{...c, opened_at:c.opened_at||new Date().toISOString()},
+         events: events.filter(e=>e.case_id===caseId),
+         contracts: [], forecasts: []};
+  } else {
+    try{ d = await api("/cases/"+encodeURIComponent(caseId)); }catch(e){ return; }
+  }
   const c = d.case;
   let html = `<h2 class="px">${esc(c.id)}</h2>
     <div class="kv">
@@ -658,7 +1073,8 @@ function drawCalibration(bins){
 }
 
 /* ---------------------------------------------------------------- boot */
-if(token){ pollStatus(); pollEvents(); pollMetrics(); }
+if(token || DEMO){ pollStatus(); pollEvents(); pollMetrics(); }
+if(new URLSearchParams(location.search).get("tab")==="metrics") setTab("metrics");
 setInterval(pollStatus, 3000);
 setInterval(pollEvents, 6000);
 setInterval(pollMetrics, 30000);
