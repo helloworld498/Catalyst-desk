@@ -15,7 +15,8 @@ from desk.ledger.documents import store_document
 from desk.pipeline.queue import enqueue
 
 LOG = logging.getLogger(__name__)
-BASE_URL = "https://financialmodelingprep.com"
+# FMP's "stable" API — the legacy /api/v3/ paths 403 for new accounts.
+BASE_URL = "https://financialmodelingprep.com/stable"
 
 
 def utcnow() -> datetime:
@@ -30,38 +31,23 @@ def snapshot_consensus(as_of_date: date | None = None) -> None:
 
     with httpx.Client(timeout=60) as client, connection() as conn:
         universe = load_universe(conn, utcnow())
-        earnings_calendar = fmp_get(
-            client,
-            "/api/v3/earning_calendar",
-            settings.fmp_api_key,
-            {
-                "from": as_of_date.isoformat(),
-                "to": as_of_date.replace(year=as_of_date.year + 1).isoformat(),
-            },
-        )
-        earnings_by_symbol = group_earnings(earnings_calendar, {ticker for _, ticker in universe})
         for entity_id, ticker in universe:
-            estimates = fmp_get(
-                client,
-                f"/api/v3/analyst-estimates/{ticker}",
-                settings.fmp_api_key,
-                {"period": "quarter", "limit": 4},
-            )
+            # Per-symbol /earnings carries the next scheduled date AND the
+            # consensus EPS/revenue estimates for it — the global calendar
+            # endpoint is unreliable and /analyst-estimates is plan-gated.
+            earnings = fmp_get(
+                client, "/earnings", settings.fmp_api_key, {"symbol": ticker}
+            ) or []
             price_target = fmp_get(
                 client,
-                "/api/v4/price-target-consensus",
+                "/price-target-consensus",
                 settings.fmp_api_key,
                 {"symbol": ticker},
             )
-            write_estimate_rows(
-                conn,
-                entity_id,
-                as_of_date,
-                estimates,
-                earnings_by_symbol.get(ticker, []),
-            )
+            calendar = upcoming_calendar(earnings, as_of_date)
+            write_earnings_rows(conn, entity_id, as_of_date, calendar)
             write_price_target_row(conn, entity_id, as_of_date, price_target)
-            enqueue_if_earnings_changed(conn, entity_id, ticker, earnings_by_symbol.get(ticker, []))
+            enqueue_if_earnings_changed(conn, entity_id, ticker, calendar)
 
 
 def load_universe(conn, as_of: datetime) -> list[tuple[str, str]]:
@@ -80,60 +66,62 @@ def load_universe(conn, as_of: datetime) -> list[tuple[str, str]]:
 
 
 def fmp_get(client: httpx.Client, path: str, api_key: str, params: dict[str, Any]) -> Any:
+    """GET an FMP endpoint. Plan-gated endpoints (401/402/403) degrade to
+    None with a warning instead of failing the whole snapshot — and errors
+    never log the URL, which would leak the API key into logs."""
     merged = dict(params)
     merged["apikey"] = api_key
     response = client.get(BASE_URL + path, params=merged)
-    response.raise_for_status()
+    if response.status_code in (401, 402, 403, 404):
+        LOG.warning("fmp %s unavailable on this plan (HTTP %s)", path, response.status_code)
+        return None
+    if response.is_error:
+        raise RuntimeError(f"fmp {path} failed: HTTP {response.status_code}")
     return response.json()
 
 
-def group_earnings(payload: list[dict], tickers: set[str]) -> dict[str, list[dict]]:
-    grouped: dict[str, list[dict]] = {}
-    for row in payload:
-        symbol = str(row.get("symbol", "")).upper()
-        if symbol in tickers:
-            grouped.setdefault(symbol, []).append(row)
-    return grouped
+def upcoming_calendar(earnings: list[dict], as_of_date: date) -> list[dict]:
+    """Future scheduled earnings rows (date >= as_of), soonest first."""
+    future = [
+        row for row in earnings
+        if str(row.get("date", "")) >= as_of_date.isoformat()
+    ]
+    return sorted(future, key=lambda row: str(row.get("date", "")))
 
 
-def write_estimate_rows(
-    conn,
-    entity_id: str,
-    as_of_date: date,
-    estimates: list[dict],
-    earnings_calendar: list[dict],
+def write_earnings_rows(
+    conn, entity_id: str, as_of_date: date, calendar: list[dict]
 ) -> None:
+    """One eps_next_q + revenue_next_q snapshot from the nearest scheduled
+    report (mean = FMP's consensus estimate for it). The full upcoming
+    calendar rides along in raw for the implied-move calculation and the
+    earnings-date-change trigger."""
+    if not calendar:
+        return
+    upcoming = calendar[0]
+    raw = {"earnings_calendar": calendar, "source_row": upcoming}
+    metric_map = {
+        "epsEstimated": "eps_next_q",
+        "revenueEstimated": "revenue_next_q",
+    }
     with conn.transaction():
-        for row in estimates[:4]:
-            fiscal_period = row.get("date") or row.get("period")
-            raw = dict(row)
-            raw["earnings_calendar"] = earnings_calendar
-            metric_map = {
-                "epsAvg": "eps_next_q",
-                "revenueAvg": "revenue_next_q",
-            }
-            for source_key, metric in metric_map.items():
-                conn.execute(
-                    """
-                    INSERT INTO consensus_snapshots (
-                      id, entity_id, as_of_date, metric, fiscal_period,
-                      mean, high, low, n_analysts, raw
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    (
-                        new_id(),
-                        entity_id,
-                        as_of_date,
-                        metric,
-                        fiscal_period,
-                        row.get(source_key),
-                        row.get(source_key.replace("Avg", "High")),
-                        row.get(source_key.replace("Avg", "Low")),
-                        row.get("numberAnalystEstimatedRevenue")
-                        or row.get("numberAnalystsEstimatedEps"),
-                        jsonb(raw),
-                    ),
-                )
+        for source_key, metric in metric_map.items():
+            conn.execute(
+                """
+                INSERT INTO consensus_snapshots (
+                  id, entity_id, as_of_date, metric, fiscal_period, mean, raw
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    new_id(),
+                    entity_id,
+                    as_of_date,
+                    metric,
+                    str(upcoming.get("date") or ""),
+                    upcoming.get(source_key),
+                    jsonb(raw),
+                ),
+            )
 
 
 def write_price_target_row(conn, entity_id: str, as_of_date: date, payload: Any) -> None:
@@ -224,6 +212,8 @@ def enqueue_if_earnings_changed(conn, entity_id: str, ticker: str, current: list
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
+    # httpx logs full request URLs at INFO — including the apikey param.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     snapshot_consensus()
 
 

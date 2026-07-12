@@ -23,6 +23,34 @@ def research_payload(case_id: str, document_id: str) -> str:
     )
 
 
+def test_markdown_fenced_json_is_tolerated(conn, monkeypatch):
+    """Live models wrap JSON in ```json fences despite instructions —
+    the first real Haiku calls all failed on this before the stripper."""
+    fenced = (
+        "```json\n"
+        + json.dumps(
+            {
+                "material": False,
+                "entity_ids": [],
+                "category": "earnings",
+                "attribution": "unknown",
+                "summary": "Routine.",
+                "materiality_rationale": "Nothing new.",
+                "suggested_questions": [],
+            }
+        )
+        + "\n```"
+    )
+
+    def fake(prompt_text, model_id, max_tokens, thinking=False):
+        return fenced, 10, 10
+
+    monkeypatch.setattr("desk.agents.runner.call_anthropic", fake)
+    output, call_id = run_agent("triage", None, AgentInput(EVIDENCE=""))
+    assert output.material is False
+    assert call_id
+
+
 def test_citation_outside_evidence_set_rejected(conn, monkeypatch):
     def fake(prompt_text, model_id, max_tokens, thinking=False):
         return research_payload("case_x", "doc_outside"), 10, 10

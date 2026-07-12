@@ -142,7 +142,7 @@ def _invoke_validate_log(
         text, input_tokens, output_tokens = call(
             prompt_text, model_id, max_tokens, thinking=thinking
         )
-        output = output_model.model_validate_json(text)
+        output = output_model.model_validate_json(strip_code_fences(text))
         referential_checks(
             output,
             as_of=as_of,
@@ -219,6 +219,20 @@ def _request_params(
     if thinking:
         params["thinking"] = {"type": "adaptive"}
     return params
+
+
+def strip_code_fences(text: str) -> str:
+    """Models often wrap JSON in markdown fences despite instructions;
+    tolerate ```json ... ``` (and bare ```) before schema validation."""
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        first_newline = stripped.find("\n")
+        if first_newline != -1:
+            stripped = stripped[first_newline + 1 :]
+        stripped = stripped.rstrip()
+        if stripped.endswith("```"):
+            stripped = stripped[:-3]
+    return stripped.strip()
 
 
 def _extract_text(message: Any) -> tuple[str, int | None, int | None]:

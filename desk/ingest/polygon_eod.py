@@ -312,6 +312,7 @@ def option_mid(option: dict) -> float | None:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     snapshot_eod()
 
 

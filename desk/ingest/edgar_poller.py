@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -52,12 +52,21 @@ def load_universe_ciks(conn, as_of: datetime) -> list[tuple[str, str]]:
     return [(row["entity_id"], row["cik"]) for row in rows]
 
 
+# Only filings this recent are ingested. Without this, the first poll pulls
+# SEC's full "recent" list (up to ~1000 filings/company, years back), opening
+# cases on long-resolved catalysts the models may know the outcomes of.
+LOOKBACK_DAYS = 7
+
+
 def poll_entity(client: httpx.Client, conn, entity_id: str, cik: str) -> None:
     payload = edgar_get(client, SUBMISSIONS_URL.format(cik=cik))
     recent = payload.get("filings", {}).get("recent", {})
     filings = zip_recent_filings(recent)
+    cutoff = (utcnow() - timedelta(days=LOOKBACK_DAYS)).date().isoformat()
     for filing in filings:
         if filing.get("form") not in FORM_TYPES:
+            continue
+        if str(filing.get("filingDate", "")) < cutoff:
             continue
         accession_no = filing["accessionNumber"]
         primary = filing["primaryDocument"]
@@ -167,6 +176,7 @@ def edgar_get_bytes(client: httpx.Client, url: str) -> bytes:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     poll_edgar()
 
 
