@@ -121,10 +121,10 @@
 /* ---------------------------------------------------------------- config */
 const AGENTS = ["triage","research","forecast","challenge"];
 const AGENT_META = {
-  triage:   {name:"TRIAGE",   role:"mailroom · haiku",          shirt:"#3987e5", hair:"#2c2c2a"},
-  research: {name:"RESEARCH", role:"analyst · sonnet",          shirt:"#199e70", hair:"#5a3d1e"},
-  forecast: {name:"FORECAST", role:"corner office · opus",      shirt:"#c98500", hair:"#8a8a8a"},
-  challenge:{name:"CHALLENGE",role:"devil's advocate · sonnet", shirt:"#e66767", hair:"#1e1e1e"},
+  triage:   {name:"TRIAGE",   role:"the fox · mailroom · haiku"},
+  research: {name:"RESEARCH", role:"the owl · analyst · sonnet"},
+  forecast: {name:"FORECAST", role:"the wolf · corner office · opus"},
+  challenge:{name:"CHALLENGE",role:"the bear (case) · devil's advocate · sonnet"},
 };
 const CAT_COLOR = {earnings:"#3987e5",guidance:"#199e70",regulatory:"#9085e9",
                    product:"#c98500",supply_chain:"#d55181",dislocation:"#e66767"};
@@ -364,19 +364,9 @@ function label(text,x,y,color){ cx.fillStyle=color||"#9aa3ad"; cx.font="10px mon
 function shadowEllipse(x,y,w,h){ cx.fillStyle=C.shadow; cx.beginPath();
   cx.ellipse(x,y,w,h,0,0,7); cx.fill(); }
 
-/* ---- sprite system: string-map pixel people, unit=2px, outlined ---- */
+/* ---- sprite system: anthro-animal analysts in suits, unit=2px, outlined ---- */
 const U = 2;
-const BODY_ROWS = [
-  "....hhhhh....",
-  "..hhhhhhhhh..",
-  "..hhhhhhhhh..",
-  "..hsssssssh..",
-  "..sssssssss..",
-  "..sEEsssEEs..",
-  "..sssssssss..",
-  "...sssssss...",
-  "....sssss....",
-  "....sssss....",
+const BODY_ROWS = [                       // shoulders -> jacket hem (suit + tie)
   "..jjwwtwwjj..",
   ".jjjwwtwwjjj.",
   ".jjjwwtwwjjj.",
@@ -386,24 +376,77 @@ const BODY_ROWS = [
   ".jjjjjjjjjjj.",
   "..jjjjjjjjj..",
 ];
-const HAIR_VARIANTS = {
-  short: null,                                       // BODY_ROWS as-is
-  part:  ["....hhhhh....","..hhhhhhhhh..","..hhhhhhsss..","..hssssssss.."],
-  bald:  [".............","...hh...hh...","..hsssssssh..","..sssssssss.."],
-  long:  ["....hhhhh....","..hhhhhhhhh..",".hhhhhhhhhhh.",".hhssssssshh."],
+const HEADS = {                            // 10 rows x 13 cols per species
+  fox: [
+    ".ff.......ff.",
+    ".fff.....fff.",
+    ".ffff...ffff.",
+    "..fffffffff..",
+    "..fffffffff..",
+    "..fEEfffEEf..",
+    "..fffffffff..",
+    "..ffFFFFFff..",
+    "...fFFnFFf...",
+    "....fffff....",
+  ],
+  owl: [
+    "..f.......f..",
+    "..ff.....ff..",
+    "..fffffffff..",
+    ".fffffffffff.",
+    ".fFFFfffFFFf.",
+    ".fFEFfffFEFf.",
+    ".fFFFfffFFFf.",
+    "..fffnnfff...",
+    "...ffnnff....",
+    "....fffff....",
+  ],
+  wolf: [
+    ".ff.......ff.",
+    ".fff.....fff.",
+    "..fffffffff..",
+    "..fffffffff..",
+    "..fffffffff..",
+    "..fEEfffEEf..",
+    "..fffffffff..",
+    "..fFFFFFFFf..",
+    "...FFFnnFFF..",
+    "....fffff....",
+  ],
+  bear: [
+    "..ff.....ff..",
+    ".ffff...ffff.",
+    ".fffffffffff.",
+    ".fffffffffff.",
+    "..fffffffff..",
+    "..fEEfffEEf..",
+    "..fffffffff..",
+    "...fFFFFFf...",
+    "....FFnnFF...",
+    "....fffff....",
+  ],
+  lion: [
+    "..mmmmmmmmm..",
+    ".mmmmmmmmmmm.",
+    ".mmfffffffmm.",
+    ".mmfffffffmm.",
+    ".mmfffffffmm.",
+    ".mmfEEfEEfmm.",
+    ".mmfffffffmm.",
+    ".mmfFFFFFfmm.",
+    "..mFFnnFFm...",
+    "...mfffffm...",
+  ],
 };
 const PEOPLE = {
-  triage:   {skin:"#e8b88a", hair:"#5a3d22", tie:"#3987e5", variant:"short"},
-  research: {skin:"#c68e5f", hair:"#20242b", tie:"#199e70", variant:"part"},
-  forecast: {skin:"#e8c39a", hair:"#b9bfc7", tie:"#c98500", variant:"bald", glasses:true},
-  challenge:{skin:"#8d5a3b", hair:"#141519", tie:"#e66767", variant:"long"},
-  you:      {skin:"#e8b88a", hair:"#3a2e22", tie:"#52515e", variant:"short"},
+  triage:   {species:"fox",  fur:"#d97a2e", lite:"#f2e6d4", nose:"#3a2a1e", tie:"#3987e5"},
+  research: {species:"owl",  fur:"#8a6f4d", lite:"#efe7d3", nose:"#d98a2e", tie:"#199e70"},
+  forecast: {species:"wolf", fur:"#9aa1ab", lite:"#d6dade", nose:"#2b2e33", tie:"#c98500", glasses:true},
+  challenge:{species:"bear", fur:"#7a5233", lite:"#c9a883", nose:"#33241a", tie:"#e66767"},
+  you:      {species:"lion", fur:"#d8a850", lite:"#f0dcae", nose:"#4a331f", mane:"#8a5a28", tie:"#52515e"},
 };
 function spriteRows(p){
-  const rows = BODY_ROWS.slice();
-  const v = HAIR_VARIANTS[p.variant];
-  if(v) for(let i=0;i<4;i++) rows[i]=v[i];
-  return rows;
+  return HEADS[p.species].concat(BODY_ROWS);
 }
 function drawSprite(xc, yTop, p, t, state){
   const rows = spriteRows(p);
@@ -423,9 +466,12 @@ function drawSprite(xc, yTop, p, t, state){
   // color pass
   for(const [cI,r,ch] of cells){
     let col;
-    if(ch==="h") col=p.hair;
-    else if(ch==="s") col=p.skin;
-    else if(ch==="E") col= blink ? p.skin : "#1c1e24";
+    if(ch==="f") col=p.fur;
+    else if(ch==="F") col=p.lite;
+    else if(ch==="m") col=p.mane || p.fur;
+    else if(ch==="n") col=p.nose;
+    else if(ch==="s") col=p.fur;                                // paws
+    else if(ch==="E") col= blink ? p.fur : "#1c1e24";
     else if(ch==="j") col= (cI<4) ? "#343945" : "#2b2f3a";     // jacket w/ lapel shading
     else if(ch==="w") col="#f4f5f7";
     else if(ch==="t") col=p.tie;
@@ -439,14 +485,14 @@ function drawSprite(xc, yTop, p, t, state){
     cx.strokeRect(x0+8*U+.5, yTop+5*U-1.5, 3*U-1, 2*U);
     px(x0+5*U, yTop+5*U, 3*U, 1, "#22252c");               // bridge
   }
-  // typing hands
+  // typing paws
   if(state==="working"){
     const a = Math.sin(t/95)>0 ? 0 : 1;
-    px(x0+1*U, yTop+14*U+a*2, U, U, p.skin);
-    px(x0+11*U, yTop+14*U+(1-a)*2, U, U, p.skin);
+    px(x0+1*U, yTop+14*U+a*2, U, U, p.fur);
+    px(x0+11*U, yTop+14*U+(1-a)*2, U, U, p.fur);
   } else {
-    px(x0+1*U, yTop+14*U, U, U, p.skin);
-    px(x0+11*U, yTop+14*U, U, U, p.skin);
+    px(x0+1*U, yTop+14*U, U, U, p.fur);
+    px(x0+11*U, yTop+14*U, U, U, p.fur);
   }
 }
 function bubble(x,y,ch,color){
