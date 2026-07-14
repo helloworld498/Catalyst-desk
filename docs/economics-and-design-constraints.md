@@ -132,11 +132,15 @@ Ordered by cost-of-being-wrong.
 
 ## 5. Near-term action list
 
-1. **Polygon tier verification email/trial** — confirm `/v3/snapshot/options`
-   (chain + IV + greeks) is on the tier you intend to buy. Decision point:
-   ~$60/mo stocks-only vs ~$230/mo with options, both architecturally fine.
+1. **Polygon EOD session dating (fixed 2026-07-14)** — delayed plans 403
+   same-day `/v2/aggs/grouped/...`. `desk/ingest/polygon_eod.py` now defaults
+   to the **previous weekday**; cron still 21:45 UTC. Backfill with
+   `--backfill-days 60`. Re-verify `/v3/snapshot/options` is on the paid tier
+   (endpoint returned 200 on the current key). Decision point remains
+   ~$60/mo stocks-only vs ~$230/mo with options.
 2. **FMP + Polygon signups** → fill `.env` → start the crons. The ledger
-   clock starts the day the pipeline runs.
+   clock starts the day the pipeline runs. **Status:** crons are live;
+   consensus snapshots writing; prices were empty until the EOD date fix.
 3. **Zacks quote request** — fire and forget today; gates month-4.
 4. **VPS + Postgres 16** — one box, systemd worker + cron (see
    `ops/crontab`). No container orchestration.

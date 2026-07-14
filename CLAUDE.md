@@ -81,6 +81,12 @@ Handlers are idempotent against at-least-once job delivery (state-checked).
   applied, universe seeded (30 entities / 150 aliases). If no Postgres:
   `uv run --with pgserver` bootstraps an ephemeral one for tests.
 - Always run `uv run ruff check` and `uv run pytest` before committing.
+- **Day-1 market data (Polygon):** `snapshot_eod` targets the **previous
+  weekday**, not Eastern “today” — delayed/starter keys 403 same-day grouped
+  bars (`Attempted to request today's data`). Cron: `ops/crontab` 21:45 UTC.
+  Idempotent on `(entity_id, trading_date)`. Option chains are live snapshots
+  (fetched on the daily run / latest backfill day only). Backfill:
+  `uv run python -m desk.jobs.snapshot_eod --backfill-days 60`.
 
 ## Scoring-loop semantics (added 2026-07-11 after external review)
 

@@ -1,4 +1,7 @@
 # UTC. All entries invoke the uv venv python.
+# snapshot_eod defaults to the previous weekday (delayed Polygon plans 403
+# "today's" grouped bars). One-shot backfill:
+#   uv run python -m desk.jobs.snapshot_eod --backfill-days 60
 45 21 * * 1-5  cd /home/ubuntu/Goldman-stanley-TMT && /home/ubuntu/.local/bin/uv run python -m desk.jobs.snapshot_eod >> /home/ubuntu/Goldman-stanley-TMT/logs/cron.log 2>&1
 15 22 * * 1-5  cd /home/ubuntu/Goldman-stanley-TMT && /home/ubuntu/.local/bin/uv run python -m desk.jobs.snapshot_consensus >> /home/ubuntu/Goldman-stanley-TMT/logs/cron.log 2>&1
 */10 10-22 * * 1-5 cd /home/ubuntu/Goldman-stanley-TMT && /home/ubuntu/.local/bin/uv run python -m desk.jobs.poll_edgar >> /home/ubuntu/Goldman-stanley-TMT/logs/cron.log 2>&1

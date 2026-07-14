@@ -46,6 +46,8 @@ uv run uvicorn desk.api.app:app --port 8000
 # ingestion (normally cron, see ops/crontab)
 uv run python -m desk.jobs.poll_edgar
 uv run python -m desk.jobs.snapshot_eod
+# delayed Polygon plans: defaults to previous weekday; one-shot history:
+# uv run python -m desk.jobs.snapshot_eod --backfill-days 60
 uv run python -m desk.jobs.snapshot_consensus
 uv run python -m desk.jobs.resolve_contracts
 ```

@@ -26,5 +26,5 @@ class TokenBucket:
             time.sleep(sleep_for)
 
 
-polygon_bucket = TokenBucket(5)
+polygon_bucket = TokenBucket(2)  # stay under delayed/starter burst caps during backfill
 edgar_bucket = TokenBucket(2)
