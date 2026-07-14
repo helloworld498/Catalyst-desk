@@ -1,12 +1,34 @@
 # thinking: true = adaptive extended thinking ({type: adaptive}); required
 #   explicitly on Opus models (they run without thinking when omitted).
 #   Thinking tokens count against max_tokens, hence the headroom on those
-#   tiers. Not supported on haiku-4-5 (older generation) — leave it off.
-# batch: true routes the tier through the Message Batches API — a flat 50%
-#   token discount at the cost of minutes of latency per call (fine for this
-#   EOD pipeline). The worker heartbeats its lock, so long calls are safe.
+#   tiers. Anthropic-only — leave it off for OpenRouter providers.
+# batch: true routes Anthropic tiers through the Message Batches API — a
+#   flat 50% token discount at the cost of minutes of latency per call.
+#   The worker heartbeats its lock, so long calls are safe. Ignored for
+#   provider: openrouter.
+# provider: openrouter routes via OpenRouter's OpenAI-compatible API using
+#   OPENROUTER_KEY. Default is anthropic.
+# openrouter_provider: optional OpenRouter routing object.
+#   Prefer `only` (no `order`) when sticky session cache affinity matters —
+#   `order` disables OpenRouter sticky routing. Triage uses `order` for an
+#   explicit failover chain; challenge pins xAI with `only` for cache hits.
 tiers:
-  fast:  {model: "claude-haiku-4-5", max_tokens: 2048,  batch: false}
-  mid:   {model: "claude-sonnet-5",  max_tokens: 8192,  batch: false, thinking: true}
-  deep:  {model: "claude-opus-4-8",  max_tokens: 16000, batch: false, thinking: true}
-agent_tiers: {triage: fast, research: mid, forecast: deep, challenge: mid}
+  fast:
+    model: "deepseek/deepseek-v4-flash"
+    max_tokens: 2048
+    batch: false
+    provider: openrouter
+    # Prefer Baidu Qianfan; fall through this list only (no other hosts).
+    openrouter_provider:
+      order: [baidu, gmicloud, fireworks, deepseek]
+      allow_fallbacks: false
+  mid:
+    model: "x-ai/grok-4.5"
+    max_tokens: 8192
+    batch: false
+    provider: openrouter
+    # Pin Grok to xAI so session sticky routing can keep the system cache warm.
+    openrouter_provider: {only: [xai], allow_fallbacks: false}
+  research: {model: "claude-sonnet-5",            max_tokens: 8192,  batch: false, thinking: true}
+  deep:     {model: "claude-opus-4-8",            max_tokens: 16000, batch: false, thinking: true}
+agent_tiers: {triage: fast, research: research, forecast: deep, challenge: mid}

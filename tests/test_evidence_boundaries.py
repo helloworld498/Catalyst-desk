@@ -23,6 +23,23 @@ def research_payload(case_id: str, document_id: str) -> str:
     )
 
 
+def _fake_llm(payload: str):
+    def fake(
+        system,
+        user,
+        model_id,
+        max_tokens,
+        thinking=False,
+        *,
+        cache_key=None,
+        openrouter_provider=None,
+    ):
+        del system, user, model_id, max_tokens, thinking, cache_key, openrouter_provider
+        return payload, 10, 10
+
+    return fake
+
+
 def test_markdown_fenced_json_is_tolerated(conn, monkeypatch):
     """Live models wrap JSON in ```json fences despite instructions —
     the first real Haiku calls all failed on this before the stripper."""
@@ -42,20 +59,22 @@ def test_markdown_fenced_json_is_tolerated(conn, monkeypatch):
         + "\n```"
     )
 
-    def fake(prompt_text, model_id, max_tokens, thinking=False):
-        return fenced, 10, 10
-
-    monkeypatch.setattr("desk.agents.runner.call_anthropic", fake)
+    monkeypatch.setattr("desk.agents.runner.call_openrouter", _fake_llm(fenced))
     output, call_id = run_agent("triage", None, AgentInput(EVIDENCE=""))
     assert output.material is False
     assert call_id
+    call = conn.execute(
+        "SELECT model_id, prompt_text FROM agent_calls WHERE id = %s", (call_id,)
+    ).fetchone()
+    assert call["model_id"] == "deepseek/deepseek-v4-flash"
+    assert call["prompt_text"].endswith("Return JSON only.")
 
 
 def test_citation_outside_evidence_set_rejected(conn, monkeypatch):
-    def fake(prompt_text, model_id, max_tokens, thinking=False):
-        return research_payload("case_x", "doc_outside"), 10, 10
-
-    monkeypatch.setattr("desk.agents.runner.call_anthropic", fake)
+    monkeypatch.setattr(
+        "desk.agents.runner.call_anthropic",
+        _fake_llm(research_payload("case_x", "doc_outside")),
+    )
     with pytest.raises(AgentValidationError) as err:
         run_agent(
             "research", None, AgentInput(EVIDENCE=""),
@@ -77,10 +96,10 @@ def test_case_id_echo_mismatch_rejected(conn, monkeypatch):
     )
     conn.commit()
 
-    def fake(prompt_text, model_id, max_tokens, thinking=False):
-        return research_payload("case_WRONG", "doc_e"), 10, 10
-
-    monkeypatch.setattr("desk.agents.runner.call_anthropic", fake)
+    monkeypatch.setattr(
+        "desk.agents.runner.call_anthropic",
+        _fake_llm(research_payload("case_WRONG", "doc_e")),
+    )
     with pytest.raises(AgentValidationError) as err:
         run_agent(
             "research", "case_echo", AgentInput(EVIDENCE=""),
@@ -91,24 +110,21 @@ def test_case_id_echo_mismatch_rejected(conn, monkeypatch):
 
 def test_too_soon_deadline_rejected(conn, monkeypatch):
     soon = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
-
-    def fake(prompt_text, model_id, max_tokens, thinking=False):
-        return json.dumps(
-            {
-                "contract": {
-                    "question": "Q?",
-                    "resolution_criteria": "C",
-                    "resolution_source": "S",
-                    "deadline": soon,
-                },
-                "probability": 0.6,
-                "abstained": False,
-                "scenarios": {},
-                "evidence_document_ids": [],
-            }
-        ), 10, 10
-
-    monkeypatch.setattr("desk.agents.runner.call_anthropic", fake)
+    payload = json.dumps(
+        {
+            "contract": {
+                "question": "Q?",
+                "resolution_criteria": "C",
+                "resolution_source": "S",
+                "deadline": soon,
+            },
+            "probability": 0.6,
+            "abstained": False,
+            "scenarios": {},
+            "evidence_document_ids": [],
+        }
+    )
+    monkeypatch.setattr("desk.agents.runner.call_anthropic", _fake_llm(payload))
     with pytest.raises(AgentValidationError) as err:
         run_agent(
             "forecast", None, AgentInput(EVIDENCE=""),

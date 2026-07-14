@@ -1,0 +1,17 @@
+[Unit]
+Description=Catalyst Desk job worker (pipeline state machine)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/Goldman-stanley-TMT
+ExecStart=/home/ubuntu/.local/bin/uv run python -m desk.jobs.run_worker
+Restart=always
+RestartSec=5
+# batch-mode LLM calls can run for minutes; give the worker time to finish a job
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target

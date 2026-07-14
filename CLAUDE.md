@@ -49,10 +49,20 @@ Handlers are idempotent against at-least-once job delivery (state-checked).
 
 ## Key implementation facts
 
-- Model tiers in `config/models.yaml` (haiku/sonnet-5/opus-4-8). No sampling
+- Model tiers in `config/models.yaml` (fast=DeepSeek V4 Flash via OpenRouter,
+  mid=Grok 4.5 via OpenRouter, research=Sonnet, deep=Opus). No sampling
   params — `temperature` 400s on current Claude models. `batch: true` per
   tier = Message Batches API, 50% cheaper, minutes latency; worker heartbeats
   locks so batch calls survive the 15-min stale-lock reaper.
+- **Prompt caching (revisit with volume):** `desk/agents/runner.py` splits
+  stable system vs per-call user. Anthropic research/forecast currently omit
+  `cache_control` (write premium not worth it at low volume; research system
+  can sit under the cache floor). OpenRouter challenge (Grok) uses sticky
+  `session_id` + `only: [xai]`; triage uses ordered provider failover (no
+  sticky). **Future agents: before flipping Anthropic cache on for forecast
+  or research, measure `agent_calls` spacing/volume and run the break-even
+  math — including whether raising the stable prompt past the cache floor
+  would pay for itself.** Pricing/TTL notes live in `AGENTS.md` §1.9.
 - Auth: single bearer token (`API_BEARER_TOKEN`), fails closed 503 if unset;
   `/healthz` and static `/dash` exempt.
 - Dashboard: `dash/index.html`, single file, canvas pixel office served at

@@ -5,6 +5,7 @@ from io import BytesIO
 from typing import Any
 
 import trafilatura
+from lxml import html
 from pypdf import PdfReader
 
 from desk.db.json import jsonb
@@ -13,7 +14,7 @@ from desk.ids import new_id
 from desk.ledger.hashing import sha256_hex
 from desk.pipeline.queue import enqueue
 
-PARSER_VERSION = "v0:trafilatura+pypdf"
+PARSER_VERSION = "v1:trafilatura+lxml-fallback+pypdf"
 
 
 def utcnow() -> datetime:
@@ -114,9 +115,46 @@ def extract_text(*, raw: bytes, source_url: str, source_type: str, meta: dict[st
     )
     if looks_like_html:
         extracted = trafilatura.extract(decoded)
-        return extracted if extracted is not None else decoded
+        return extracted if extracted else extract_html_fallback(decoded)
 
     return decoded
+
+
+def extract_html_fallback(decoded: str) -> str:
+    """Recover visible text when trafilatura rejects filing-style HTML."""
+    try:
+        root = html.fromstring(decoded)
+    except (ValueError, html.etree.ParserError):
+        return decoded
+    for node in root.xpath("//script|//style|//noscript"):
+        node.drop_tree()
+    return "\n".join(line.strip() for line in root.text_content().splitlines() if line.strip())
+
+
+def document_text_for_agents(
+    *,
+    raw: bytes,
+    parsed_text: str | None,
+    source_url: str,
+    source_type: str,
+    meta: dict[str, Any],
+) -> str:
+    """Return clean evidence, repairing legacy rows whose parser stored raw HTML.
+
+    Agent calls persist the resulting EVIDENCE in agent_calls.input_json, so
+    this deterministic read-time repair preserves the immutable document row
+    while making old filings usable immediately.
+    """
+    parsed = parsed_text or ""
+    looks_unparsed = "<html" in parsed[:2000].lower() or parsed.count("<") > 100
+    if parsed and not looks_unparsed:
+        return parsed
+    return extract_text(
+        raw=raw,
+        source_url=source_url,
+        source_type=source_type,
+        meta=meta,
+    )
 
 
 def extract_pdf(raw: bytes) -> str:

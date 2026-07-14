@@ -27,7 +27,18 @@ def make_fake_call_anthropic(entity_id: str):
         assert match is not None, "case_id missing from prompt input_json"
         return match.group(1)
 
-    def fake(prompt_text: str, model_id: str, max_tokens: int, thinking: bool = False):
+    def fake(
+        system: str,
+        user: str,
+        model_id: str,
+        max_tokens: int,
+        thinking: bool = False,
+        *,
+        cache_key: str | None = None,
+        openrouter_provider: dict | None = None,
+    ):
+        del cache_key, openrouter_provider
+        prompt_text = f"{system}\n\n{user}"
         doc_ids = re.findall(r"\[document_id=([^\]]+)\]", prompt_text)
         doc_id = doc_ids[0] if doc_ids else None
         if "triage analyst" in prompt_text:
@@ -116,9 +127,9 @@ def seed_entity(conn, entity_id: str) -> None:
 def test_full_pipeline_document_to_closed_case(conn, monkeypatch):
     entity_id = "entity_pipeline"
     seed_entity(conn, entity_id)
-    monkeypatch.setattr(
-        "desk.agents.runner.call_anthropic", make_fake_call_anthropic(entity_id)
-    )
+    fake = make_fake_call_anthropic(entity_id)
+    monkeypatch.setattr("desk.agents.runner.call_anthropic", fake)
+    monkeypatch.setattr("desk.agents.runner.call_openrouter", fake)
 
     document_id = store_document(
         source_type="press_release",
@@ -259,7 +270,17 @@ def test_non_material_triage_opens_no_case(conn, monkeypatch):
     entity_id = "entity_quiet"
     seed_entity(conn, entity_id)
 
-    def fake(prompt_text: str, model_id: str, max_tokens: int, thinking: bool = False):
+    def fake(
+        system: str,
+        user: str,
+        model_id: str,
+        max_tokens: int,
+        thinking: bool = False,
+        *,
+        cache_key: str | None = None,
+        openrouter_provider: dict | None = None,
+    ):
+        del system, user, model_id, max_tokens, thinking, cache_key, openrouter_provider
         out = {
             "material": False,
             "entity_ids": [],
@@ -272,6 +293,7 @@ def test_non_material_triage_opens_no_case(conn, monkeypatch):
         return json.dumps(out), 50, 25
 
     monkeypatch.setattr("desk.agents.runner.call_anthropic", fake)
+    monkeypatch.setattr("desk.agents.runner.call_openrouter", fake)
 
     store_document(
         source_type="press_release",

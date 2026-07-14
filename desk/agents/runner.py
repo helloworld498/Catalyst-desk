@@ -3,11 +3,13 @@ from __future__ import annotations
 import contextlib
 import json
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import anthropic
+import httpx
 import yaml
 from pydantic import BaseModel, ValidationError
 
@@ -24,11 +26,18 @@ from desk.agents.schemas import (
 from desk.db.json import jsonb
 from desk.db.pool import connection
 from desk.ids import new_id
+from desk.ledger.documents import document_text_for_agents
 from desk.ledger.hashing import sha256_hex
 
 ROOT = Path(__file__).resolve().parents[2]
 PROMPT_DIR = ROOT / "desk" / "agents" / "prompts"
 MODELS_PATH = ROOT / "config" / "models.yaml"
+WIRE_JSON_SUFFIX = "\n\nReturn JSON only."
+
+# Marker that separates the stable task prompt (role/rules/schema) from the
+# per-call payload (input_json + EVIDENCE). Must appear verbatim in every
+# prompt markdown file under desk/agents/prompts/.
+_VARIABLE_MARKER = "Input:\n{input_json}"
 
 OUTPUT_MODELS: dict[str, type[BaseModel]] = {
     "triage": CaseTrigger,
@@ -40,6 +49,17 @@ OUTPUT_MODELS: dict[str, type[BaseModel]] = {
 
 class AgentValidationError(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class RenderedPrompt:
+    """Stable system prefix (cacheable) + variable user suffix (never cached)."""
+
+    system: str
+    user: str
+
+    def combined(self) -> str:
+        return f"{self.system}\n\n{self.user}"
 
 
 def run_agent(
@@ -59,19 +79,26 @@ def run_agent(
     retry_error: str | None = None
 
     for _attempt in range(2):
-        attempt_prompt = prompt
+        # Retries append only to the user message so the cached system prefix
+        # stays byte-identical across attempts.
+        attempt_user = prompt.user
         if retry_error is not None:
-            attempt_prompt = prompt + "\n\nValidation errors from prior attempt:\n" + retry_error
+            attempt_user = (
+                prompt.user + "\n\nValidation errors from prior attempt:\n" + retry_error
+            )
         output, error, call_id = _invoke_validate_log(
             agent=agent,
             case_id=case_id,
             input_obj=input_obj,
             output_model=output_model,
-            prompt_text=attempt_prompt,
+            system=prompt.system,
+            user=attempt_user,
             model_id=tier["model"],
             max_tokens=int(tier["max_tokens"]),
             use_batch=bool(tier.get("batch", False)),
             thinking=bool(tier.get("thinking", False)),
+            provider=str(tier.get("provider", "anthropic")),
+            openrouter_provider=tier.get("openrouter_provider"),
             as_of=as_of,
             allowed_document_ids=allowed_document_ids,
             min_deadline=min_deadline,
@@ -105,14 +132,36 @@ def load_agent_tier(agent: str) -> dict[str, Any]:
     return dict(config["tiers"][tier_name])
 
 
-def render_prompt(agent: str, input_obj: BaseModel, output_model: type[BaseModel]) -> str:
+def render_prompt(
+    agent: str, input_obj: BaseModel, output_model: type[BaseModel]
+) -> RenderedPrompt:
+    """Split each agent markdown into a cacheable system prefix and a variable user suffix.
+
+    Cached: ROLE / METHOD / RULES / OUTPUT schema (stable per agent).
+    Not cached: per-call input_json + EVIDENCE (+ validation retry text).
+    """
     template = (PROMPT_DIR / f"{agent}.md").read_text(encoding="utf-8")
+    if _VARIABLE_MARKER not in template:
+        raise ValueError(
+            f"prompt {agent}.md missing variable marker {_VARIABLE_MARKER!r}; "
+            "refusing to guess a cache boundary"
+        )
+    system_tmpl, _rest = template.split(_VARIABLE_MARKER, 1)
+    schema = json.dumps(output_model.model_json_schema(), sort_keys=True)
+    system = system_tmpl.format(schema=schema).strip()
+
     input_json = input_obj.model_dump(mode="json")
-    format_vars = dict(input_json)
-    format_vars["input_json"] = json.dumps(input_json, sort_keys=True)
-    format_vars["EVIDENCE"] = input_json.get("EVIDENCE", "")
-    format_vars["schema"] = json.dumps(output_model.model_json_schema(), sort_keys=True)
-    return template.format(**format_vars)
+    # Drop EVIDENCE from the JSON blob — it is attached as its own block so
+    # the model sees one copy, matching the previous prompt layout.
+    payload = {k: v for k, v in input_json.items() if k != "EVIDENCE"}
+    evidence = input_json.get("EVIDENCE", "") or ""
+    user = (
+        "Input:\n"
+        + json.dumps(payload, sort_keys=True)
+        + "\n\nEVIDENCE:\n"
+        + evidence
+    )
+    return RenderedPrompt(system=system, user=user)
 
 
 def _invoke_validate_log(
@@ -121,11 +170,14 @@ def _invoke_validate_log(
     case_id: str | None,
     input_obj: BaseModel,
     output_model: type[BaseModel],
-    prompt_text: str,
+    system: str,
+    user: str,
     model_id: str,
     max_tokens: int,
     use_batch: bool = False,
     thinking: bool = False,
+    provider: str = "anthropic",
+    openrouter_provider: dict[str, Any] | None = None,
     as_of: datetime | None = None,
     allowed_document_ids: set[str] | None = None,
     min_deadline: datetime | None = None,
@@ -136,11 +188,21 @@ def _invoke_validate_log(
     error: str | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    # Include every text byte sent to the provider in the ledger hash. Roles
+    # remain represented by the stable system/user split in input_json.
+    prompt_text = f"{system}\n\n{user}{WIRE_JSON_SUFFIX}"
+    cache_key = f"desk-{agent}-{model_id}-{sha256_hex(system.encode())[:16]}"
 
     try:
-        call = call_anthropic_batch if use_batch else call_anthropic
+        call = _resolve_llm_call(provider=provider, use_batch=use_batch)
         text, input_tokens, output_tokens = call(
-            prompt_text, model_id, max_tokens, thinking=thinking
+            system,
+            user,
+            model_id,
+            max_tokens,
+            thinking=thinking,
+            cache_key=cache_key,
+            openrouter_provider=openrouter_provider,
         )
         output = output_model.model_validate_json(strip_code_fences(text))
         referential_checks(
@@ -161,7 +223,14 @@ def _invoke_validate_log(
             )
         output_json = output.model_dump(mode="json")
         valid = True
-    except (ValidationError, ValueError, json.JSONDecodeError, anthropic.APIError) as exc:
+    except (
+        ValidationError,
+        ValueError,
+        json.JSONDecodeError,
+        anthropic.APIError,
+        httpx.HTTPError,
+        KeyError,
+    ) as exc:
         output = None
         valid = False
         error = str(exc)
@@ -202,7 +271,8 @@ def _invoke_validate_log(
 
 
 def _request_params(
-    prompt_text: str,
+    system: str,
+    user: str,
     model_id: str,
     max_tokens: int,
     thinking: bool,
@@ -211,10 +281,18 @@ def _request_params(
     # current Claude models (Opus 4.8 / Sonnet 5 / Haiku 4.5 family).
     # thinking uses the adaptive form; the old budget_tokens form also 400s.
     # Opus models run without thinking unless it is set explicitly.
+    #
+    # Do not pay Anthropic's cache-write premium at current case volume. The
+    # stable research prompt is below the cache minimum and forecasts rarely
+    # repeat inside the five-minute TTL. OpenRouter/DeepSeek implicit caching
+    # is handled separately in call_openrouter.
     params: dict[str, Any] = {
         "model": model_id,
         "max_tokens": max_tokens,
-        "messages": [{"role": "user", "content": prompt_text + "\n\nReturn JSON only."}],
+        "system": system,
+        "messages": [
+            {"role": "user", "content": user + WIRE_JSON_SUFFIX},
+        ],
     }
     if thinking:
         params["thinking"] = {"type": "adaptive"}
@@ -247,16 +325,105 @@ def _extract_text(message: Any) -> tuple[str, int | None, int | None]:
     )
 
 
-def call_anthropic(
-    prompt_text: str,
+def _resolve_llm_call(*, provider: str, use_batch: bool):
+    if provider == "openrouter":
+        # OpenRouter has no Anthropic Message Batches equivalent here.
+        return call_openrouter
+    if provider != "anthropic":
+        raise ValueError(f"unknown LLM provider: {provider}")
+    return call_anthropic_batch if use_batch else call_anthropic
+
+
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_TIMEOUT_S = 120.0
+
+
+def call_openrouter(
+    system: str,
+    user: str,
     model_id: str,
     max_tokens: int,
     thinking: bool = False,
+    *,
+    cache_key: str | None = None,
+    openrouter_provider: dict[str, Any] | None = None,
 ) -> tuple[str, int | None, int | None]:
+    """OpenAI-compatible chat completions via OpenRouter (triage / challenge).
+
+    Stable task text goes in `system`; case payload in `user`. DeepSeek and
+    xAI cache matching message prefixes automatically. OpenRouter `session_id`
+    provides cache affinity when sticky routing is active. Sticky routing is
+    skipped when `provider.order` is set (explicit failover takes priority).
+    """
+    del thinking  # Anthropic-adaptive thinking is not used on this path.
+    settings = get_settings()
+    if not settings.openrouter_key:
+        raise ValueError("OPENROUTER_KEY is not set")
+    headers = {
+        "Authorization": f"Bearer {settings.openrouter_key}",
+        "Content-Type": "application/json",
+    }
+    body: dict[str, Any] = {
+        "model": model_id,
+        "max_tokens": max_tokens,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user + WIRE_JSON_SUFFIX},
+        ],
+        "response_format": {"type": "json_object"},
+    }
+    if openrouter_provider:
+        body["provider"] = dict(openrouter_provider)
+    # OpenRouter disables sticky routing when provider.order is set; skip
+    # session_id in that case so we don't pretend affinity still applies.
+    if cache_key and not (openrouter_provider or {}).get("order"):
+        body["session_id"] = cache_key
+    response = httpx.post(
+        OPENROUTER_URL,
+        headers=headers,
+        json=body,
+        timeout=OPENROUTER_TIMEOUT_S,
+    )
+    response.raise_for_status()
+    data = response.json()
+    message = data["choices"][0]["message"]
+    text = openrouter_message_text(message.get("content"))
+    usage = data.get("usage") or {}
+    return (
+        text,
+        usage.get("prompt_tokens"),
+        usage.get("completion_tokens"),
+    )
+
+
+def openrouter_message_text(content: Any) -> str:
+    """Normalize OpenRouter's string or content-block response forms."""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        return "".join(
+            str(block.get("text", ""))
+            for block in content
+            if isinstance(block, dict) and block.get("type") in {"text", "output_text"}
+        ).strip()
+    return ""
+
+
+def call_anthropic(
+    system: str,
+    user: str,
+    model_id: str,
+    max_tokens: int,
+    thinking: bool = False,
+    *,
+    cache_key: str | None = None,
+    openrouter_provider: dict[str, Any] | None = None,
+) -> tuple[str, int | None, int | None]:
+    del cache_key, openrouter_provider
     settings = get_settings()
     client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
     response = client.messages.create(
-        **_request_params(prompt_text, model_id, max_tokens, thinking)
+        **_request_params(system, user, model_id, max_tokens, thinking)
     )
     return _extract_text(response)
 
@@ -266,10 +433,14 @@ BATCH_TIMEOUT_S = 3600
 
 
 def call_anthropic_batch(
-    prompt_text: str,
+    system: str,
+    user: str,
     model_id: str,
     max_tokens: int,
     thinking: bool = False,
+    *,
+    cache_key: str | None = None,
+    openrouter_provider: dict[str, Any] | None = None,
 ) -> tuple[str, int | None, int | None]:
     """Same call via the Message Batches API: 50% cheaper, minutes of latency.
 
@@ -277,13 +448,14 @@ def call_anthropic_batch(
     a flat 50% token discount is free money. Enable per tier with
     `batch: true` in config/models.yaml.
     """
+    del cache_key, openrouter_provider
     settings = get_settings()
     client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
     batch = client.messages.batches.create(
         requests=[
             {
                 "custom_id": "call",
-                "params": _request_params(prompt_text, model_id, max_tokens, thinking),
+                "params": _request_params(system, user, model_id, max_tokens, thinking),
             }
         ]
     )
@@ -335,12 +507,22 @@ def referential_checks(
             as_of = conn.execute("SELECT now() AS now").fetchone()["now"]
         for document_id in doc_ids:
             row = conn.execute(
-                "SELECT parsed_text FROM documents WHERE id = %s AND knowledge_time <= %s",
+                """
+                SELECT parsed_text, raw_bytes, source_url, source_type, meta
+                FROM documents
+                WHERE id = %s AND knowledge_time <= %s
+                """,
                 (document_id, as_of),
             ).fetchone()
             if row is None:
                 raise ValueError(f"document_id does not exist as of {as_of}: {document_id}")
-            documents[document_id] = row["parsed_text"] or ""
+            documents[document_id] = document_text_for_agents(
+                raw=bytes(row["raw_bytes"]),
+                parsed_text=row["parsed_text"],
+                source_url=row["source_url"],
+                source_type=row["source_type"],
+                meta=row["meta"],
+            )
 
         if isinstance(output, CaseTrigger):
             for entity_id in output.entity_ids:

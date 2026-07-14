@@ -24,6 +24,7 @@ from desk.agents.schemas import AgentInput, CaseTrigger, CounterThesis, Forecast
 from desk.db.json import jsonb
 from desk.db.pool import connection
 from desk.ids import new_id
+from desk.ledger.documents import document_text_for_agents
 from desk.pipeline.queue import enqueue
 from desk.pipeline.states import State, create_case, transition
 from desk.scoring.calibration import category_feedback
@@ -436,14 +437,21 @@ def build_document_evidence(
     for document_id in document_ids:
         row = conn.execute(
             """
-            SELECT parsed_text FROM documents
+            SELECT parsed_text, raw_bytes, source_url, source_type, meta
+            FROM documents
             WHERE id = %s AND knowledge_time <= %s
             """,
             (document_id, as_of),
         ).fetchone()
         if row is None or row["parsed_text"] is None:
             continue
-        text = row["parsed_text"][:EVIDENCE_CHARS_PER_DOC]
+        text = document_text_for_agents(
+            raw=bytes(row["raw_bytes"]),
+            parsed_text=row["parsed_text"],
+            source_url=row["source_url"],
+            source_type=row["source_type"],
+            meta=row["meta"],
+        )[:EVIDENCE_CHARS_PER_DOC]
         blocks.append(f"[document_id={document_id}]\n{text}")
     return "\n\n".join(blocks)
 
