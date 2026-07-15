@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from desk.ingest.dislocation_scanner import scan_dislocations
 from desk.ingest.edgar_poller import poll_edgar
 from desk.ingest.fmp_consensus import snapshot_consensus
 from desk.ingest.polygon_eod import snapshot_eod
@@ -73,6 +74,10 @@ def handle_poll_edgar(payload: dict[str, Any]) -> None:
     poll_edgar()
 
 
+def handle_scan_dislocations(payload: dict[str, Any]) -> None:
+    scan_dislocations()
+
+
 DISPATCH: dict[str, Handler] = {
     "parse_document": handle_parse_document,
     "run_agent": handle_run_agent,
@@ -85,6 +90,7 @@ DISPATCH: dict[str, Handler] = {
     "snapshot_eod": handle_snapshot_eod,
     "snapshot_consensus": handle_snapshot_consensus,
     "poll_edgar": handle_poll_edgar,
+    "scan_dislocations": handle_scan_dislocations,
 }
 
 

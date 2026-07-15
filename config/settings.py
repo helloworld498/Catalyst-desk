@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     api_bearer_token: str = ""
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
+    api_host: str = "127.0.0.1"
+    api_port: int = 8000
 
 
 @lru_cache

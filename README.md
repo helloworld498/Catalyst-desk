@@ -41,7 +41,7 @@ Everything below needs only `.env` filled in (API keys + `API_BEARER_TOKEN`).
 uv run python -m desk.jobs.run_worker
 
 # API (bearer token required on every route except /healthz)
-uv run uvicorn desk.api.app:app --port 8000
+uv run python -m desk.api.serve
 
 # ingestion (normally cron, see ops/crontab)
 uv run python -m desk.jobs.poll_edgar
@@ -60,3 +60,6 @@ curl -X POST http://localhost:8000/cases/<case_id>/review `
   -H "Content-Type: application/json" `
   -d '{"approved": true, "actor": "human:you"}'
 ```
+
+The API binds to `127.0.0.1:8000` by default so it is private to your machine.
+Override with `API_HOST` or `API_PORT` in `.env` if needed.

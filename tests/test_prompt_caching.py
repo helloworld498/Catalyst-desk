@@ -93,7 +93,11 @@ def test_openrouter_uses_documented_sticky_cache_routing(monkeypatch):
         def json(self):
             return {
                 "choices": [{"message": {"content": '{"material": false}'}}],
-                "usage": {"prompt_tokens": 12, "completion_tokens": 4},
+                "usage": {
+                    "prompt_tokens": 12,
+                    "completion_tokens": 4,
+                    "cost": 0.00042,
+                },
             }
 
     def fake_post(url, *, headers, json, timeout):
@@ -106,7 +110,7 @@ def test_openrouter_uses_documented_sticky_cache_routing(monkeypatch):
     monkeypatch.setattr(runner.httpx, "post", fake_post)
 
     # Challenge-style: only + session_id keeps xAI sticky cache affinity.
-    text, input_tokens, output_tokens = call_openrouter(
+    text, input_tokens, output_tokens, cost_usd = call_openrouter(
         "stable system",
         "variable evidence",
         "x-ai/grok-4.5",
@@ -117,6 +121,7 @@ def test_openrouter_uses_documented_sticky_cache_routing(monkeypatch):
 
     assert text == '{"material": false}'
     assert (input_tokens, output_tokens) == (12, 4)
+    assert cost_usd == 0.00042
     assert captured["body"]["session_id"] == "desk-challenge-model-hash"
     assert "prompt_cache_key" not in captured["body"]
     assert captured["body"]["provider"]["only"] == ["xai"]

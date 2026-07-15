@@ -46,6 +46,11 @@ OUTPUT_MODELS: dict[str, type[BaseModel]] = {
     "challenge": CounterThesis,
 }
 
+LLMResult = (
+    tuple[str, int | None, int | None]
+    | tuple[str, int | None, int | None, float | None]
+)
+
 
 class AgentValidationError(ValueError):
     pass
@@ -188,6 +193,7 @@ def _invoke_validate_log(
     error: str | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    cost_usd: float | None = None
     # Include every text byte sent to the provider in the ledger hash. Roles
     # remain represented by the stable system/user split in input_json.
     prompt_text = f"{system}\n\n{user}{WIRE_JSON_SUFFIX}"
@@ -195,14 +201,16 @@ def _invoke_validate_log(
 
     try:
         call = _resolve_llm_call(provider=provider, use_batch=use_batch)
-        text, input_tokens, output_tokens = call(
-            system,
-            user,
-            model_id,
-            max_tokens,
-            thinking=thinking,
-            cache_key=cache_key,
-            openrouter_provider=openrouter_provider,
+        text, input_tokens, output_tokens, cost_usd = _unpack_llm_result(
+            call(
+                system,
+                user,
+                model_id,
+                max_tokens,
+                thinking=thinking,
+                cache_key=cache_key,
+                openrouter_provider=openrouter_provider,
+            )
         )
         output = output_model.model_validate_json(strip_code_fences(text))
         referential_checks(
@@ -248,8 +256,10 @@ def _invoke_validate_log(
                 INSERT INTO agent_calls (
                   id, case_id, agent, model_id, prompt_sha256, prompt_text,
                   input_json, output_json, valid, error, input_tokens,
-                  output_tokens, latency_ms
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                  output_tokens, cost_usd, latency_ms
+                ) VALUES (
+                  %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                )
                 """,
             (
                 call_id,
@@ -264,10 +274,19 @@ def _invoke_validate_log(
                 error,
                 input_tokens,
                 output_tokens,
+                cost_usd,
                 latency_ms,
             ),
         )
     return output, error, call_id
+
+
+def _unpack_llm_result(result: LLMResult) -> tuple[str, int | None, int | None, float | None]:
+    """Accept legacy three-field provider adapters while adding cost accounting."""
+    if len(result) == 3:
+        text, input_tokens, output_tokens = result
+        return text, input_tokens, output_tokens, None
+    return result
 
 
 def _request_params(
@@ -347,7 +366,7 @@ def call_openrouter(
     *,
     cache_key: str | None = None,
     openrouter_provider: dict[str, Any] | None = None,
-) -> tuple[str, int | None, int | None]:
+) -> tuple[str, int | None, int | None, float | None]:
     """OpenAI-compatible chat completions via OpenRouter (triage / challenge).
 
     Stable task text goes in `system`; case payload in `user`. DeepSeek and
@@ -389,10 +408,12 @@ def call_openrouter(
     message = data["choices"][0]["message"]
     text = openrouter_message_text(message.get("content"))
     usage = data.get("usage") or {}
+    cost = usage.get("cost")
     return (
         text,
-        usage.get("prompt_tokens"),
-        usage.get("completion_tokens"),
+        usage.get("prompt_tokens", usage.get("input_tokens")),
+        usage.get("completion_tokens", usage.get("output_tokens")),
+        float(cost) if cost is not None else None,
     )
 
 

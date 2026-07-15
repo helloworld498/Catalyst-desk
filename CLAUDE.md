@@ -110,36 +110,34 @@ Handlers are idempotent against at-least-once job delivery (state-checked).
   baselines, inclusion rules, ~350-resolution power reality). Raw mean
   Brier is not skill; never claim skill without baseline-relative numbers.
 
-## Prioritized backlog (updated 2026-07-11, in order)
+## Prioritized backlog (updated 2026-07-14, in order)
 
-1. **Telegram alerts** — case opened / IN_REVIEW / dislocation → push. The
-   user's core pain is "I'm human, I miss movements."
-2. **Dislocation scanner** — deterministic: >2σ move vs 60-day vol on
-   `price_snapshots`, no open case → auto-triage. NOT an LLM.
-3. **Macro calendar** — CPI/FOMC/jobs dates as a table; inject into
-   `market_context` so contracts don't straddle macro coin-flips.
-4. **Transcripts ingestion** (FMP) — earnings calls are the #1 junior-analyst
+1. **Transcripts ingestion** (FMP) — earnings calls are the #1 junior-analyst
    workload; prerequisite for earnings-night flow.
-5. **Ops hardening** — worker service definition, DB-aware healthz, queue
+2. **Ops hardening** — worker service definition, DB-aware healthz, queue
    age/dead-job metrics + alerts, backups; deterministic execution keys +
    batch provider-request-id resume before flipping `batch: true`.
-6. **Replay → audit-reconstruction upgrade** — store input row hashes +
+3. **Replay → audit-reconstruction upgrade** — store input row hashes +
    code/prompt/config versions per call; verify prompt hashes; event-sourced
    case state (review doc P1).
-7. **Scout agent** (pull side) — per-case web search/fetch; everything it
+4. **Scout agent** (pull side) — per-case web search/fetch; everything it
    reads is stored as a document before citation.
-8. **Shadow debate experiment** (per evaluation-protocol arms A-D) — needs a
+5. **Shadow debate experiment** (per evaluation-protocol arms A-D) — needs a
    DeepSeek/OpenAI-compatible provider seam + forecast_initial/revision
    split. Shadow-only until the power target; NOT an architecture rewrite.
-9. **Morning Brief**, **KPI ledger**, earnings-night flow, expectation-gap
+6. **Morning Brief**, **KPI ledger**, earnings-night flow, expectation-gap
    screen, benchmark report page. See roadmap doc.
-10. Option-chain storage diet (derived fields + compressed raw artifact) and
+7. Option-chain storage diet (derived fields + compressed raw artifact) and
     a properly interpolated 30-day IV.
 
 Push = deterministic sensors, never agents. Pull = the scout agent.
 Prompt overhaul + calibration self-feedback: DONE 2026-07-10.
 Scoring loop, revisions, evidence boundaries, implied-move + EDGAR fixes:
 DONE 2026-07-11.
+Telegram alerts: DONE 2026-07-14.
+Dislocation scanner (>2σ vs prior 60-return vol, no open case → auto-triage):
+DONE 2026-07-14.
+Macro calendar (remaining 2026 CPI/FOMC/jobs → `market_context`): DONE 2026-07-14.
 
 ## Deferred / non-goals reaffirmed
 

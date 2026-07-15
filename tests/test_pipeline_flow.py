@@ -290,7 +290,7 @@ def test_non_material_triage_opens_no_case(conn, monkeypatch):
             "materiality_rationale": "No new financial information.",
             "suggested_questions": [],
         }
-        return json.dumps(out), 50, 25
+        return json.dumps(out), 50, 25, 0.0001
 
     monkeypatch.setattr("desk.agents.runner.call_anthropic", fake)
     monkeypatch.setattr("desk.agents.runner.call_openrouter", fake)
@@ -307,8 +307,15 @@ def test_non_material_triage_opens_no_case(conn, monkeypatch):
 
     cases = conn.execute("SELECT id FROM cases").fetchall()
     assert cases == []
-    calls = conn.execute("SELECT agent, valid FROM agent_calls").fetchall()
-    assert [(row["agent"], row["valid"]) for row in calls] == [("triage", True)]
+    calls = conn.execute(
+        "SELECT agent, valid, input_tokens, output_tokens, cost_usd FROM agent_calls"
+    ).fetchall()
+    assert len(calls) == 1
+    assert calls[0]["agent"] == "triage"
+    assert calls[0]["valid"] is True
+    assert calls[0]["input_tokens"] == 50
+    assert calls[0]["output_tokens"] == 25
+    assert float(calls[0]["cost_usd"]) == 0.0001
 
 
 def test_api_fails_closed_without_token(monkeypatch):

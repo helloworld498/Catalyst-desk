@@ -22,6 +22,7 @@ TRUNCATE_TABLES = [
     "agent_calls",
     "case_events",
     "cases",
+    "macro_events",
     "consensus_snapshots",
     "option_surface_snapshots",
     "price_snapshots",

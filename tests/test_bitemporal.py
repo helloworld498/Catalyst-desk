@@ -14,6 +14,7 @@ LEDGER_TABLES = [
     "price_snapshots",
     "option_surface_snapshots",
     "consensus_snapshots",
+    "macro_events",
     "case_events",
     "agent_calls",
     "forecast_contracts",
@@ -112,6 +113,15 @@ def insert_minimal_ledger_rows(conn):
         """
         INSERT INTO consensus_snapshots (id, entity_id, as_of_date, metric, raw)
         VALUES ('consensus_ledger', 'entity_ledger', '2026-07-09', 'eps_next_q', '{}'::jsonb)
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO macro_events (
+          id, event_type, event_name, event_time, source_url
+        ) VALUES (
+          'macro_ledger', 'cpi', 'CPI', '2026-08-12T12:30:00Z', 'fixture://macro'
+        )
         """
     )
     conn.execute(

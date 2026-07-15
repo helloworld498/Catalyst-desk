@@ -35,9 +35,16 @@ LOG = logging.getLogger(__name__)
 CONTRACT_SCHEMA_VERSION = "v1"
 
 # Document types that should open a triage pass once parsed.
-TRIAGE_SOURCE_TYPES = {"edgar_filing", "press_release", "transcript", "news"}
+TRIAGE_SOURCE_TYPES = {
+    "edgar_filing",
+    "market_dislocation",
+    "news",
+    "press_release",
+    "transcript",
+}
 EVIDENCE_DOC_LIMIT = 3
 EVIDENCE_CHARS_PER_DOC = 12000
+MACRO_CONTEXT_DAYS = 180
 # A contract must leave the human at least this long to review before its
 # deadline; enforced at the validation seam so the model gets the error back.
 MIN_REVIEW_WINDOW = timedelta(hours=24)
@@ -59,7 +66,7 @@ def maybe_enqueue_triage(document_id: str) -> str | None:
     """Enqueue a triage pass for a freshly parsed document (idempotent)."""
     with connection() as conn, conn.transaction():
         row = conn.execute(
-            "SELECT source_type, parsed_text FROM documents WHERE id = %s",
+            "SELECT entity_id, source_type, parsed_text FROM documents WHERE id = %s",
             (document_id,),
         ).fetchone()
         if row is None or row["source_type"] not in TRIAGE_SOURCE_TYPES:
@@ -100,7 +107,7 @@ def handle_triage(payload: dict[str, Any]) -> None:
                 return
             row = conn.execute(
                 """
-                SELECT parsed_text FROM documents
+                SELECT entity_id, source_type, parsed_text FROM documents
                 WHERE id = %s AND knowledge_time <= %s
                 """,
                 (document_id, as_of),
@@ -109,6 +116,24 @@ def handle_triage(payload: dict[str, Any]) -> None:
                 raise ValueError(f"document not found: {document_id}")
             if row["parsed_text"] is None:
                 raise RuntimeError(f"document not parsed yet: {document_id}")
+            if row["source_type"] == "market_dislocation":
+                open_case = conn.execute(
+                    """
+                    SELECT 1 FROM cases
+                    WHERE entity_id = %s
+                      AND state NOT IN ('CLOSED', 'REJECTED')
+                    LIMIT 1
+                    """,
+                    (row["entity_id"],),
+                ).fetchone()
+                if open_case is not None:
+                    LOG.info(
+                        "dislocation triage skipped, open case entity_id=%s",
+                        row["entity_id"],
+                    )
+                    return
+                input_data["entity_id"] = row["entity_id"]
+                input_data["category"] = "dislocation"
             input_data["EVIDENCE"] = build_document_evidence(conn, [document_id], as_of)
 
     output, _call_id = run_agent(
@@ -461,8 +486,9 @@ def market_context(
     entity_id: str | None,
     as_of: datetime,
 ) -> dict[str, Any]:
+    macro = macro_calendar(conn, as_of)
     if entity_id is None:
-        return {}
+        return {"macro_calendar": macro}
     price = conn.execute(
         """
         SELECT trading_date, close, vwap
@@ -497,7 +523,29 @@ def market_context(
         "price": _plain(dict(price)) if price is not None else None,
         "options": _plain(dict(options)) if options is not None else None,
         "consensus": [_plain(dict(row)) for row in consensus],
+        "macro_calendar": macro,
     }
+
+
+def macro_calendar(conn: Connection, as_of: datetime) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT id, event_type, event_name, event_time, source_url, details
+        FROM macro_events event
+        WHERE event.knowledge_time <= %s
+          AND event.event_time >= %s
+          AND event.event_time < %s + make_interval(days => %s)
+          AND NOT EXISTS (
+            SELECT 1
+            FROM macro_events correction
+            WHERE correction.supersedes_id = event.id
+              AND correction.knowledge_time <= %s
+          )
+        ORDER BY event.event_time, event.id
+        """,
+        (as_of, as_of, as_of, MACRO_CONTEXT_DAYS, as_of),
+    ).fetchall()
+    return [_plain(dict(row)) for row in rows]
 
 
 def _plain(value: Any) -> Any:
