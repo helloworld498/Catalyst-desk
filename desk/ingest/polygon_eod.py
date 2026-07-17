@@ -101,19 +101,23 @@ def snapshot_eod(
                 if price is not None and not price_exists(conn, entity_id, trading_date):
                     write_price_snapshot(conn, entity_id, trading_date, price)
                 if include_options:
-                    if option_exists(conn, entity_id, trading_date):
+                    # Fast idempotency path for normal same-day reruns.
+                    if option_exists(conn, entity_id, now_eastern_date()):
                         continue
                     chain = fetch_option_chain(client, settings.polygon_api_key, ticker)
+                    option_trading_date = option_snapshot_trading_date(chain)
+                    if option_exists(conn, entity_id, option_trading_date):
+                        continue
                     fields = derive_option_fields(
                         chain,
                         spot=spot_from_price(price),
                         next_earnings_date=next_earnings_date(
-                            conn, entity_id, trading_date
+                            conn, entity_id, option_trading_date
                         ),
-                        as_of_date=trading_date,
+                        as_of_date=option_trading_date,
                     )
                     write_option_snapshot(
-                        conn, entity_id, trading_date, fields, chain
+                        conn, entity_id, option_trading_date, fields, chain
                     )
             except Exception:
                 failures += 1
@@ -310,6 +314,28 @@ def fetch_option_chain(client: httpx.Client, api_key: str, ticker: str) -> dict:
         path_or_url = payload.get("next_url")
         params = None
     return {"results": results}
+
+
+def option_snapshot_trading_date(
+    chain: dict, *, fallback: date | None = None
+) -> date:
+    """Market date represented by a live Polygon option-chain snapshot.
+
+    The stock bar can be delayed by one session, so its trading_date must
+    never label the live option surface. Polygon's per-contract
+    `day.last_updated` is a nanosecond epoch at the represented market date.
+    """
+    timestamps = [
+        option.get("day", {}).get("last_updated")
+        for option in chain.get("results", [])
+        if option.get("day", {}).get("last_updated") is not None
+    ]
+    if not timestamps:
+        return fallback or now_eastern_date()
+    latest_ns = max(int(value) for value in timestamps)
+    return datetime.fromtimestamp(latest_ns / 1_000_000_000, UTC).astimezone(
+        EASTERN
+    ).date()
 
 
 def spot_from_price(price: dict | None) -> float | None:

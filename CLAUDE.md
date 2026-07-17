@@ -85,7 +85,9 @@ Handlers are idempotent against at-least-once job delivery (state-checked).
   weekday**, not Eastern “today” — delayed/starter keys 403 same-day grouped
   bars (`Attempted to request today's data`). Cron: `ops/crontab` 21:45 UTC.
   Idempotent on `(entity_id, trading_date)`. Option chains are live snapshots
-  (fetched on the daily run / latest backfill day only). Backfill:
+  (fetched on the daily run / latest backfill day only); their `trading_date`
+  comes from Polygon's `day.last_updated`, never the delayed stock-bar date.
+  Backfill:
   `uv run python -m desk.jobs.snapshot_eod --backfill-days 60`.
 
 ## Scoring-loop semantics (added 2026-07-11 after external review)
