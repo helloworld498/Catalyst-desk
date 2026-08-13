@@ -6,6 +6,7 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from config.settings import get_settings
 from desk.api.cases import router as cases_router
+from desk.api.dislocations import router as dislocations_router
 from desk.api.events import router as events_router
 from desk.api.health import router as health_router
 from desk.api.metrics import router as metrics_router
@@ -42,6 +43,7 @@ def create_app() -> FastAPI:
     app.include_router(health_router)
     app.include_router(events_router)
     app.include_router(cases_router)
+    app.include_router(dislocations_router)
     app.include_router(status_router)
     app.include_router(metrics_router)
     return app

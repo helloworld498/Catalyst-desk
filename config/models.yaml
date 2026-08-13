@@ -31,4 +31,4 @@ tiers:
     openrouter_provider: {only: [xai], allow_fallbacks: false}
   research: {model: "claude-sonnet-5",            max_tokens: 8192,  batch: false, thinking: true}
   deep:     {model: "claude-opus-4-8",            max_tokens: 16000, batch: false, thinking: true}
-agent_tiers: {triage: fast, research: research, forecast: deep, challenge: mid}
+agent_tiers: {triage: fast, research: research, forecast: deep, challenge: mid, dislocation: research}

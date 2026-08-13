@@ -14,6 +14,7 @@ LEDGER_TABLES = [
     "price_snapshots",
     "option_surface_snapshots",
     "consensus_snapshots",
+    "dislocation_signals",
     "macro_events",
     "case_events",
     "agent_calls",
@@ -128,6 +129,20 @@ def insert_minimal_ledger_rows(conn):
         """
         INSERT INTO cases (id, entity_id, category, state, trigger_document_id)
         VALUES ('case_ledger', 'entity_ledger', 'earnings', 'RESOLVING', 'doc_ledger')
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO dislocation_signals (
+          id, entity_id, case_id, document_id, trading_date, event_time,
+          signal_version, trigger_reasons, direction, close, prior_close,
+          daily_return, trailing_volatility, sigma_move, lookback_returns,
+          source_snapshot_ids
+        ) VALUES (
+          'signal_ledger', 'entity_ledger', 'case_ledger', 'doc_ledger',
+          '2026-07-09', '2026-07-09T20:00:00Z', 'v1', ARRAY['sigma_move'],
+          'down', 90, 100, -0.1, 0.02, 5, 60, ARRAY['price_ledger']
+        )
         """
     )
     conn.execute(

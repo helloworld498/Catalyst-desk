@@ -211,7 +211,13 @@ def test_full_pipeline_document_to_closed_case(conn, monkeypatch):
         st = client.get("/status", headers=headers)
         assert st.status_code == 200
         body = st.json()
-        assert set(body["stages"]) == {"triage", "research", "forecast", "challenge"}
+        assert set(body["stages"]) == {
+            "triage",
+            "research",
+            "forecast",
+            "challenge",
+            "dislocation",
+        }
         assert body["stages"]["forecast"]["last_call"]["valid"] is True
         assert any(c["id"] == case["id"] for c in body["open_cases"])
 
@@ -316,6 +322,73 @@ def test_non_material_triage_opens_no_case(conn, monkeypatch):
     assert calls[0]["input_tokens"] == 50
     assert calls[0]["output_tokens"] == 25
     assert float(calls[0]["cost_usd"]) == 0.0001
+
+
+def test_triage_forces_document_entity_id_over_ticker_or_cik(conn, monkeypatch):
+    """DeepSeek often returns NFLX/CIK; dispose with documents.entity_id."""
+    entity_id = "entity_netflix"
+    seed_entity(conn, entity_id)
+    seen: dict[str, str] = {}
+
+    def fake(
+        system: str,
+        user: str,
+        model_id: str,
+        max_tokens: int,
+        thinking: bool = False,
+        *,
+        cache_key: str | None = None,
+        openrouter_provider: dict | None = None,
+    ):
+        del system, model_id, max_tokens, thinking, cache_key, openrouter_provider
+        seen["user"] = user
+        out = {
+            "material": True,
+            "entity_ids": ["NFLX", "0001065280"],
+            "category": "earnings",
+            "attribution": "named",
+            "summary": "Netflix reported quarterly results.",
+            "materiality_rationale": "Earnings 8-K with new results.",
+            "suggested_questions": ["Will Netflix beat consensus next quarter?"],
+        }
+        return json.dumps(out), 50, 25, 0.0001
+
+    monkeypatch.setattr("desk.agents.runner.call_anthropic", fake)
+    monkeypatch.setattr("desk.agents.runner.call_openrouter", fake)
+
+    document_id = store_document(
+        source_type="edgar_filing",
+        source_url="fixture://nflx-8k",
+        raw=b"NETFLIX INC Form 8-K. Revenue rose 20 percent year over year.",
+        publisher_time=None,
+        entity_id=entity_id,
+        meta={"content_type": "text/plain", "form_type": "8-K"},
+    )
+    # Only drain parse + triage; don't need the full research chain.
+    for _ in range(5):
+        job = claim("test-worker")
+        if job is None:
+            break
+        if job.job_type.startswith("run_agent:") and job.job_type != "run_agent:triage":
+            # Leave downstream agents queued; triage is what we care about.
+            complete(job.id)
+            continue
+        dispatch(job)
+        complete(job.id)
+
+    case = conn.execute(
+        "SELECT entity_id, state FROM cases WHERE trigger_document_id = %s",
+        (document_id,),
+    ).fetchone()
+    assert case is not None
+    assert case["entity_id"] == entity_id
+    assert '"allowed_entity_ids": ["entity_netflix"]' in seen["user"]
+    assert '"entity_id": "entity_netflix"' in seen["user"]
+    call = conn.execute(
+        "SELECT valid, output_json FROM agent_calls WHERE agent = 'triage'"
+    ).fetchone()
+    assert call["valid"] is True
+    assert call["output_json"]["entity_ids"] == [entity_id]
 
 
 def test_api_fails_closed_without_token(monkeypatch):

@@ -20,8 +20,8 @@ LOG = logging.getLogger(__name__)
 API_BASE = "https://api.telegram.org"
 CHANNEL = "telegram"
 
-# States whose *entry* triggers a push. TRIGGERED = a catalyst was detected;
-# IN_REVIEW = a forecast is waiting on the human gate.
+# States whose *entry* triggers a push. Dislocations attached to existing
+# cases use their own event type because the case state remains monotonic.
 ALERT_STATES = ("TRIGGERED", "IN_REVIEW")
 
 # On a fresh alerts_sent table only look back this far, so the first run
@@ -34,16 +34,22 @@ def pending_alerts(conn) -> list[dict]:
         """
         SELECT ce.id AS event_id,
                ce.case_id,
-               ce.payload->>'to' AS to_state,
+               CASE
+                 WHEN ce.event_type = 'dislocation_detected' THEN 'DISLOCATION'
+                 ELSE ce.payload->>'to'
+               END AS to_state,
                ce.knowledge_time,
+               ce.payload AS event_payload,
                c.category,
                e.primary_ticker,
                e.name AS entity_name
         FROM case_events ce
         JOIN cases c ON c.id = ce.case_id
         LEFT JOIN entities e ON e.id = c.entity_id
-        WHERE ce.event_type = 'state_change'
-          AND ce.payload->>'to' = ANY(%s)
+        WHERE (
+            (ce.event_type = 'state_change' AND ce.payload->>'to' = ANY(%s))
+            OR ce.event_type = 'dislocation_detected'
+          )
           AND ce.knowledge_time >= now() - make_interval(hours => %s)
           AND NOT EXISTS (
             SELECT 1 FROM alerts_sent s WHERE s.case_event_id = ce.id
@@ -82,10 +88,26 @@ def format_message(alert: dict, contracts: list[dict]) -> str:
     header = {
         "TRIGGERED": f"\N{HIGH VOLTAGE SIGN} Case opened: {ticker} ({alert['category']})",
         "IN_REVIEW": f"\N{WHITE HEAVY CHECK MARK} Review needed: {ticker} ({alert['category']})",
+        "DISLOCATION": f"\N{CHART WITH DOWNWARDS TREND} Price dislocation: {ticker}",
     }[alert["to_state"]]
     lines = [header, alert["case_id"]]
     if alert["entity_name"]:
         lines.append(alert["entity_name"])
+    if alert["to_state"] == "DISLOCATION":
+        payload = alert["event_payload"] or {}
+        move = payload.get("daily_return")
+        sigma = payload.get("sigma_move")
+        volume = payload.get("volume_ratio_20d")
+        details: list[str] = []
+        if move is not None:
+            details.append(f"move {float(move):+.1%}")
+        if sigma is not None:
+            details.append(f"{float(sigma):.1f} sigma")
+        if volume is not None:
+            details.append(f"volume {float(volume):.1f}x")
+        if details:
+            lines.append(" · ".join(details))
+        lines.append("New evidence attached; research update queued when applicable.")
     for c in contracts:
         if c["abstained"]:
             p = "abstained"

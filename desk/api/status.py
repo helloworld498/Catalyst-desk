@@ -13,7 +13,7 @@ from desk.db.pool import connection
 
 router = APIRouter()
 
-AGENTS = ("triage", "research", "forecast", "challenge")
+AGENTS = ("triage", "research", "forecast", "challenge", "dislocation")
 
 
 @router.get("/status")

@@ -16,11 +16,12 @@ from desk.pipeline.orchestrator import (
     handle_challenge,
     handle_forecast,
     handle_research,
+    handle_research_update,
     handle_triage,
     maybe_enqueue_triage,
 )
 from desk.pipeline.queue import Job, claim, complete, fail, heartbeat, reap_stale_locks
-from desk.scoring.resolution import mark_resolution_due
+from desk.scoring.resolution import auto_resolve_contracts, mark_resolution_due
 
 LOG = logging.getLogger(__name__)
 Handler = Callable[[dict[str, Any]], None]
@@ -30,6 +31,7 @@ AGENT_HANDLERS: dict[str, Handler] = {
     "research": handle_research,
     "forecast": handle_forecast,
     "challenge": handle_challenge,
+    "dislocation": handle_research_update,
 }
 
 
@@ -60,6 +62,7 @@ def handle_ingest_document(payload: dict[str, Any]) -> None:
 
 def handle_resolve_check(payload: dict[str, Any]) -> None:
     mark_resolution_due()
+    auto_resolve_contracts()
 
 
 def handle_snapshot_eod(payload: dict[str, Any]) -> None:
@@ -83,6 +86,8 @@ DISPATCH: dict[str, Handler] = {
     "run_agent": handle_run_agent,
     "run_agent:triage": handle_triage,
     "run_agent:research": handle_research,
+    "run_agent:research_update": handle_research_update,
+    "run_agent:dislocation": handle_research_update,
     "run_agent:forecast": handle_forecast,
     "run_agent:challenge": handle_challenge,
     "ingest_document": handle_ingest_document,

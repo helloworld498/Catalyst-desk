@@ -18,6 +18,7 @@ from desk.agents.schemas import (
     AgentInput,
     CaseTrigger,
     CounterThesis,
+    DislocationAssessment,
     EvidencePack,
     ForecastOutput,
     document_ids_in_model,
@@ -44,6 +45,7 @@ OUTPUT_MODELS: dict[str, type[BaseModel]] = {
     "research": EvidencePack,
     "forecast": ForecastOutput,
     "challenge": CounterThesis,
+    "dislocation": DislocationAssessment,
 }
 
 LLMResult = (
@@ -75,6 +77,7 @@ def run_agent(
     as_of: datetime | None = None,
     allowed_document_ids: set[str] | None = None,
     min_deadline: datetime | None = None,
+    force_entity_ids: list[str] | None = None,
 ) -> tuple[BaseModel, str]:
     if agent not in OUTPUT_MODELS:
         raise ValueError(f"unknown agent: {agent}")
@@ -107,6 +110,7 @@ def run_agent(
             as_of=as_of,
             allowed_document_ids=allowed_document_ids,
             min_deadline=min_deadline,
+            force_entity_ids=force_entity_ids,
         )
         if output is not None:
             if case_id is not None:
@@ -129,7 +133,6 @@ def run_agent_from_payload(payload: dict[str, Any]) -> tuple[BaseModel, str]:
     case_id = payload.get("case_id")
     input_obj = AgentInput.model_validate(payload.get("input", {}))
     return run_agent(agent, case_id, input_obj)
-
 
 def load_agent_tier(agent: str) -> dict[str, Any]:
     config = yaml.safe_load(MODELS_PATH.read_text(encoding="utf-8"))
@@ -186,6 +189,7 @@ def _invoke_validate_log(
     as_of: datetime | None = None,
     allowed_document_ids: set[str] | None = None,
     min_deadline: datetime | None = None,
+    force_entity_ids: list[str] | None = None,
 ) -> tuple[BaseModel | None, str | None, str]:
     started = time.monotonic()
     text: str | None = None
@@ -213,6 +217,14 @@ def _invoke_validate_log(
             )
         )
         output = output_model.model_validate_json(strip_code_fences(text))
+        # Generative proposes entity_ids; when the document already carries a
+        # known desk entity, deterministic code disposes and overwrites.
+        if (
+            force_entity_ids is not None
+            and isinstance(output, CaseTrigger)
+            and output.material
+        ):
+            output = output.model_copy(update={"entity_ids": list(force_entity_ids)})
         referential_checks(
             output,
             as_of=as_of,

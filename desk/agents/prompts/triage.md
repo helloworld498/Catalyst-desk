@@ -29,15 +29,19 @@ every material event you miss is a catalyst the desk sleeps through.
    support materiality, set material to false and say why.
 2. material=true requires entity_ids naming who this is about;
    material=false requires an empty entity_ids list.
-3. Never invent identifiers. Only use entity ids that appear in the input.
-4. Category must be the single best fit: earnings (reported results),
+3. entity_ids must be desk entity ULIDs copied from Input.allowed_entity_ids
+   (or Input.entity_id). Never use tickers, CIKs, company names, document
+   ids, or any other identifier as an entity_id — those fail validation.
+4. Never invent identifiers. If allowed_entity_ids is present, copy those
+   strings exactly when material=true.
+5. Category must be the single best fit: earnings (reported results),
    guidance (forward statements changed), regulatory (government/legal),
    product (launches/roadmaps), supply_chain (capacity/suppliers/logistics),
    dislocation (unexplained market move being investigated).
-5. suggested_questions should be the binary, deadline-bound questions a
+6. suggested_questions should be the binary, deadline-bound questions a
    forecaster could take from this document — the checkable predictions the
    event puts in play.
-6. Return JSON only, matching the schema exactly.
+7. Return JSON only, matching the schema exactly.
 
 ## OUTPUT
 Schema:

@@ -27,7 +27,7 @@ def collect_document_ids(value: Any) -> set[str]:
     found: set[str] = set()
     if isinstance(value, dict):
         for key, child in value.items():
-            if key == "document_id" and isinstance(child, str):
+            if key in {"document_id", "new_document_id"} and isinstance(child, str):
                 found.add(child)
             elif key in {"document_ids", "evidence_document_ids"} and isinstance(child, list):
                 found.update(item for item in child if isinstance(item, str))

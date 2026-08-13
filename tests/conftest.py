@@ -15,6 +15,7 @@ from desk.db.pool import close_pool
 
 TRUNCATE_TABLES = [
     "alerts_sent",
+    "dislocation_signals",
     "scores",
     "resolutions",
     "forecasts",

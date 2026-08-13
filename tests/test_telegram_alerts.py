@@ -4,6 +4,8 @@ import pytest
 
 from config.settings import get_settings
 from desk.alerts.telegram import run_once
+from desk.db.json import jsonb
+from desk.ids import new_id
 from desk.pipeline.states import State, create_case, transition
 
 
@@ -124,3 +126,34 @@ def test_failed_send_does_not_lose_or_duplicate(conn, telegram_env):
     messages: list[str] = []
     assert run_once(send=messages.append) == 1
     assert len(messages) == 1
+
+
+def test_dislocation_alert_includes_move_details(conn, telegram_env):
+    case_id = seed_triggered_case(conn, seed_entity(conn, ticker="MU"))
+    run_once(send=lambda text: None)  # consume case-open alert
+    conn.execute(
+        """
+        INSERT INTO case_events (id, case_id, event_type, actor, payload)
+        VALUES (%s, %s, 'dislocation_detected', 'system:dislocation_scanner', %s)
+        """,
+        (
+            new_id(),
+            case_id,
+            jsonb(
+                {
+                    "document_id": "doc_mu_drop",
+                    "daily_return": -0.092,
+                    "sigma_move": 3.1,
+                    "volume_ratio_20d": 2.8,
+                }
+            ),
+        ),
+    )
+    conn.commit()
+
+    messages: list[str] = []
+    assert run_once(send=messages.append) == 1
+    assert "Price dislocation: MU" in messages[0]
+    assert "move -9.2%" in messages[0]
+    assert "3.1 sigma" in messages[0]
+    assert "volume 2.8x" in messages[0]

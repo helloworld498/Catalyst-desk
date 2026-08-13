@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -47,11 +47,50 @@ class EvidencePack(BaseModel):
     unresolved_questions: list[str] = Field(max_length=5)
 
 
+class AutoResolutionSpec(BaseModel):
+    source: Literal["polygon_eod", "fmp_earnings"]
+    metric: Literal["close", "eps_actual", "revenue_actual"]
+    operator: Literal["gt", "gte", "lt", "lte"]
+    threshold: float
+    observation_date: date
+
+    @model_validator(mode="after")
+    def source_matches_metric(self) -> AutoResolutionSpec:
+        if self.source == "polygon_eod" and self.metric != "close":
+            raise ValueError("polygon_eod supports only close")
+        if self.source == "fmp_earnings" and self.metric == "close":
+            raise ValueError("fmp_earnings does not support close")
+        return self
+
+    def canonical_criteria(self) -> str:
+        labels = {
+            "gt": "is greater than",
+            "gte": "is greater than or equal to",
+            "lt": "is less than",
+            "lte": "is less than or equal to",
+        }
+        metric = {
+            "close": "official EOD close",
+            "eps_actual": "reported EPS actual",
+            "revenue_actual": "reported revenue actual",
+        }[self.metric]
+        return (
+            f"YES iff the {metric} for {self.observation_date.isoformat()} "
+            f"{labels[self.operator]} {self.threshold:g}; otherwise NO."
+        )
+
+    def canonical_source(self) -> str:
+        if self.source == "polygon_eod":
+            return "Polygon EOD aggregate"
+        return "Financial Modeling Prep earnings calendar"
+
+
 class ForecastContractDraft(BaseModel):
     question: str = Field(max_length=300)
     resolution_criteria: str = Field(max_length=500)
     resolution_source: str = Field(max_length=200)
     deadline: datetime
+    auto_resolution: AutoResolutionSpec | None = None
 
     @field_validator("deadline")
     @classmethod
@@ -90,6 +129,23 @@ class CounterThesis(BaseModel):
     verdict: Literal["stands", "weakened", "broken"]
 
 
+class DislocationAssessment(BaseModel):
+    case_id: str
+    classification: Literal[
+        "explained", "partially_explained", "unexplained", "market_transmission"
+    ]
+    fundamental_change: Literal["positive", "negative", "none_known", "uncertain"]
+    consensus_change: Literal["positive", "negative", "none_observed", "unavailable"]
+    thesis_impact: Literal["strengthened", "weakened", "unchanged", "uncertain"]
+    urgency: Literal["routine", "elevated", "immediate"]
+    most_likely_explanation: str = Field(max_length=800)
+    supporting_evidence: list[Claim] = Field(min_length=1, max_length=8)
+    contrary_explanation: str = Field(max_length=800)
+    missing_evidence: list[str] = Field(max_length=5)
+    invalidation_condition: str = Field(max_length=400)
+    forecast_revision_recommended: bool
+
+
 def normalize_ws(value: str) -> str:
     return re.sub(r"\s+", " ", value).strip()
 
@@ -99,6 +155,8 @@ def claims_in_model(model: BaseModel) -> list[Claim]:
         return model.claims
     if isinstance(model, CounterThesis):
         return model.strongest_contrary_evidence
+    if isinstance(model, DislocationAssessment):
+        return model.supporting_evidence
     return []
 
 

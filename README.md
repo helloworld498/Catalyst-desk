@@ -52,6 +52,11 @@ uv run python -m desk.jobs.snapshot_consensus
 uv run python -m desk.jobs.resolve_contracts
 ```
 
+The resolution job deterministically auto-resolves new contracts that contain
+an `auto_resolution` specification and have matching point-in-time Polygon EOD
+or FMP earnings evidence. Free-text, unsupported, or missing evidence remains
+unresolved rather than being guessed.
+
 Human review moves a case out of `IN_REVIEW`:
 
 ```powershell

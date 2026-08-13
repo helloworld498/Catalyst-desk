@@ -1,6 +1,10 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import json
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from typing import Any
 
 from desk.db.json import jsonb
 from desk.db.pool import connection
@@ -88,9 +92,13 @@ def record_resolution(
     void_reason: str | None = None,
     resolution_document_id: str | None,
     resolved_by: str,
+    evidence_json: dict[str, Any] | None = None,
 ) -> str:
-    if not resolved_by.startswith("human:"):
-        raise ValueError("resolved_by must be human:<name> in v0")
+    if not (
+        resolved_by.startswith("human:")
+        or resolved_by == "system:auto-resolution-v1"
+    ):
+        raise ValueError("resolved_by must be human:<name> or system:auto-resolution-v1")
     if voided and outcome is not None:
         raise ValueError("voided resolutions must not have an outcome")
     if not voided and outcome is None:
@@ -130,8 +138,8 @@ def record_resolution(
             """
                 INSERT INTO resolutions (
                   id, contract_id, outcome, voided, void_reason,
-                  resolution_document_id, resolved_by
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                  resolution_document_id, resolved_by, evidence_json
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 """,
             (
                 resolution_id,
@@ -141,6 +149,7 @@ def record_resolution(
                 void_reason,
                 resolution_document_id,
                 resolved_by,
+                jsonb(evidence_json) if evidence_json is not None else None,
             ),
         )
         conn.execute(
@@ -235,8 +244,190 @@ def record_resolution(
         return resolution_id
 
 
+@dataclass(frozen=True)
+class AutoResolutionResult:
+    checked: int
+    resolved: int
+    unresolved: int
+
+
+def auto_resolve_contracts(*, as_of: datetime | None = None) -> AutoResolutionResult:
+    """Resolve only contracts backed by an exact structured observation.
+
+    The forecast agent may propose the specification, but this function
+    validates its shape, retrieves point-in-time evidence, compares numbers,
+    and scores the forecast without an LLM.
+    """
+    with connection() as conn:
+        as_of = as_of or conn.execute("SELECT now() AS now").fetchone()["now"]
+        rows = conn.execute(
+            """
+            SELECT fc.id, fc.auto_resolution_spec, c.entity_id, e.primary_ticker
+            FROM forecast_contracts fc
+            JOIN cases c ON c.id = fc.case_id
+            JOIN entities e ON e.id = c.entity_id
+            WHERE fc.status = 'open'
+              AND fc.auto_resolution_spec IS NOT NULL
+              AND fc.knowledge_time <= %s
+              AND c.opened_at <= %s
+              AND e.knowledge_time <= %s
+            ORDER BY fc.knowledge_time, fc.id
+            """,
+            (as_of, as_of, as_of),
+        ).fetchall()
+
+    resolved = 0
+    for row in rows:
+        spec = _validate_auto_spec(row["auto_resolution_spec"])
+        if spec is None or spec["observation_date"] > as_of.date():
+            continue
+        evidence = _find_auto_evidence(
+            entity_id=row["entity_id"],
+            ticker=row["primary_ticker"],
+            spec=spec,
+            as_of=as_of,
+        )
+        if evidence is None:
+            continue
+        outcome = _compare(
+            Decimal(str(evidence["observed_value"])),
+            Decimal(str(spec["threshold"])),
+            spec["operator"],
+        )
+        record_resolution(
+            row["id"],
+            outcome=outcome,
+            resolution_document_id=evidence.get("document_id"),
+            resolved_by="system:auto-resolution-v1",
+            evidence_json={
+                **evidence,
+                "source": spec["source"],
+                "metric": spec["metric"],
+                "operator": spec["operator"],
+                "threshold": spec["threshold"],
+                "observation_date": spec["observation_date"].isoformat(),
+                "as_of": as_of.isoformat(),
+            },
+        )
+        resolved += 1
+    return AutoResolutionResult(
+        checked=len(rows), resolved=resolved, unresolved=len(rows) - resolved
+    )
+
+
+def _validate_auto_spec(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    required = {"source", "metric", "operator", "threshold", "observation_date"}
+    if set(value) != required:
+        return None
+    source = value.get("source")
+    metric = value.get("metric")
+    if source == "polygon_eod" and metric != "close":
+        return None
+    if source == "fmp_earnings" and metric not in {"eps_actual", "revenue_actual"}:
+        return None
+    if source not in {"polygon_eod", "fmp_earnings"}:
+        return None
+    if value.get("operator") not in {"gt", "gte", "lt", "lte"}:
+        return None
+    try:
+        threshold = Decimal(str(value["threshold"]))
+        observation_date = date.fromisoformat(str(value["observation_date"]))
+    except (ValueError, TypeError):
+        return None
+    if not threshold.is_finite():
+        return None
+    return {
+        **value,
+        "threshold": str(threshold),
+        "observation_date": observation_date,
+    }
+
+
+def _find_auto_evidence(
+    *, entity_id: str, ticker: str, spec: dict[str, Any], as_of: datetime
+) -> dict[str, Any] | None:
+    if spec["source"] == "polygon_eod":
+        with connection() as conn:
+            row = conn.execute(
+                """
+                SELECT id, close, knowledge_time
+                FROM price_snapshots
+                WHERE entity_id = %s
+                  AND trading_date = %s
+                  AND knowledge_time <= %s
+                  AND close IS NOT NULL
+                ORDER BY knowledge_time DESC
+                LIMIT 1
+                """,
+                (entity_id, spec["observation_date"], as_of),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "snapshot_id": row["id"],
+            "document_id": None,
+            "observed_value": str(row["close"]),
+            "evidence_knowledge_time": row["knowledge_time"].isoformat(),
+        }
+
+    source_key = {
+        "eps_actual": "epsActual",
+        "revenue_actual": "revenueActual",
+    }[spec["metric"]]
+    with connection() as conn:
+        documents = conn.execute(
+            """
+            SELECT id, parsed_text, knowledge_time
+            FROM documents
+            WHERE entity_id = %s
+              AND source_type = 'vendor_note'
+              AND source_url = %s
+              AND knowledge_time <= %s
+              AND parsed_text IS NOT NULL
+            ORDER BY knowledge_time DESC
+            """,
+            (entity_id, f"fmp://earning_calendar/{ticker}", as_of),
+        ).fetchall()
+    for document in documents:
+        try:
+            payload = json.loads(document["parsed_text"])
+        except (TypeError, json.JSONDecodeError):
+            continue
+        for item in payload.get("calendar", []):
+            if (
+                str(item.get("date")) == spec["observation_date"].isoformat()
+                and item.get(source_key) is not None
+            ):
+                return {
+                    "document_id": document["id"],
+                    "observed_value": str(item[source_key]),
+                    "evidence_knowledge_time": document["knowledge_time"].isoformat(),
+                }
+    return None
+
+
+def _compare(observed: Decimal, threshold: Decimal, operator: str) -> bool:
+    return {
+        "gt": observed > threshold,
+        "gte": observed >= threshold,
+        "lt": observed < threshold,
+        "lte": observed <= threshold,
+    }[operator]
+
+
 def main() -> None:
-    print(mark_resolution_due())
+    due = mark_resolution_due()
+    auto = auto_resolve_contracts()
+    print(
+        {
+            "marked_due": due,
+            "auto_checked": auto.checked,
+            "auto_resolved": auto.resolved,
+            "auto_unresolved": auto.unresolved,
+        }
+    )
 
 
 if __name__ == "__main__":

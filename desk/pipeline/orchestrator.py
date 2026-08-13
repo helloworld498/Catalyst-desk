@@ -94,6 +94,7 @@ def maybe_enqueue_triage(document_id: str) -> str | None:
 def handle_triage(payload: dict[str, Any]) -> None:
     input_data = dict(payload.get("input", {}))
     document_id = input_data.get("document_id")
+    force_entity_ids: list[str] | None = None
 
     with connection() as conn:
         as_of = _db_now(conn)
@@ -116,10 +117,17 @@ def handle_triage(payload: dict[str, Any]) -> None:
                 raise ValueError(f"document not found: {document_id}")
             if row["parsed_text"] is None:
                 raise RuntimeError(f"document not parsed yet: {document_id}")
+            if row["entity_id"]:
+                # EDGAR/FMP/dislocation docs already know their entity. Expose
+                # the ULID in the prompt and force it after the model returns
+                # so tickers/CIKs cannot kill a material triage.
+                input_data["entity_id"] = row["entity_id"]
+                input_data["allowed_entity_ids"] = [row["entity_id"]]
+                force_entity_ids = [row["entity_id"]]
             if row["source_type"] == "market_dislocation":
                 open_case = conn.execute(
                     """
-                    SELECT 1 FROM cases
+                    SELECT id FROM cases
                     WHERE entity_id = %s
                       AND state NOT IN ('CLOSED', 'REJECTED')
                     LIMIT 1
@@ -127,12 +135,18 @@ def handle_triage(payload: dict[str, Any]) -> None:
                     (row["entity_id"],),
                 ).fetchone()
                 if open_case is not None:
+                    _attach_dislocation_to_case(
+                        conn,
+                        case_id=open_case["id"],
+                        document_id=document_id,
+                        as_of=as_of,
+                    )
                     LOG.info(
-                        "dislocation triage skipped, open case entity_id=%s",
-                        row["entity_id"],
+                        "dislocation attached case_id=%s document_id=%s",
+                        open_case["id"],
+                        document_id,
                     )
                     return
-                input_data["entity_id"] = row["entity_id"]
                 input_data["category"] = "dislocation"
             input_data["EVIDENCE"] = build_document_evidence(conn, [document_id], as_of)
 
@@ -142,6 +156,7 @@ def handle_triage(payload: dict[str, Any]) -> None:
         AgentInput.model_validate(input_data),
         as_of=as_of,
         allowed_document_ids={document_id} if document_id is not None else set(),
+        force_entity_ids=force_entity_ids,
     )
     assert isinstance(output, CaseTrigger)
     if not output.material:
@@ -165,6 +180,16 @@ def handle_triage(payload: dict[str, Any]) -> None:
             )
             transition(case_id, State.TRIAGED, "agent:triage", conn=conn)
             enqueue("run_agent:research", {"case_id": case_id}, conn=conn)
+            if output.category == "dislocation" and document_id is not None:
+                enqueue(
+                    "run_agent:dislocation",
+                    {
+                        "agent": "dislocation",
+                        "case_id": case_id,
+                        "document_id": document_id,
+                    },
+                    conn=conn,
+                )
             LOG.info("case opened case_id=%s entity_id=%s", case_id, entity_id)
 
 
@@ -202,6 +227,145 @@ def handle_research(payload: dict[str, Any]) -> None:
         as_of=as_of, allowed_document_ids=set(document_ids),
     )
     enqueue("run_agent:forecast", {"case_id": case_id})
+
+
+def handle_research_update(payload: dict[str, Any]) -> None:
+    """Analyze newly attached evidence without rewinding the case state.
+
+    Case states describe the original forecast workflow and are monotonic.
+    Later evidence therefore creates another logged research call on the same
+    case rather than transitioning ACTIVE/IN_REVIEW back to RESEARCHING.
+    """
+    case_id = payload["case_id"]
+    document_id = payload["document_id"]
+    with connection() as conn:
+        as_of = _db_now(conn)
+        case = _case(conn, case_id)
+        state = State(case["state"])
+        if state in {State.CLOSED, State.REJECTED}:
+            LOG.info("research update skipped case_id=%s state=%s", case_id, state)
+            return
+        document_ids = _case_document_ids(conn, case, as_of)
+        if document_id not in document_ids:
+            document_ids.insert(0, document_id)
+        evidence = build_document_evidence(conn, document_ids, as_of)
+        context = market_context(conn, case["entity_id"], as_of)
+        signal = conn.execute(
+            """
+            SELECT signal_version, trigger_reasons, direction, trading_date,
+                   close, prior_close, daily_return, trailing_volatility,
+                   sigma_move, benchmark_return, excess_return,
+                   volume_ratio_20d, five_day_return, drawdown_20d, drawdown_60d
+            FROM dislocation_signals
+            WHERE document_id = %s AND knowledge_time <= %s
+            ORDER BY knowledge_time DESC, id DESC
+            LIMIT 1
+            """,
+            (document_id, as_of),
+        ).fetchone()
+        prior = conn.execute(
+            """
+            SELECT output_json FROM agent_calls
+            WHERE case_id = %s AND agent = 'research' AND valid
+              AND knowledge_time <= %s
+            ORDER BY knowledge_time DESC, id DESC
+            LIMIT 1
+            """,
+            (case_id, as_of),
+        ).fetchone()
+
+    run_agent(
+        "dislocation",
+        case_id,
+        AgentInput.model_validate(
+            {
+                "case_id": case_id,
+                "entity_id": case["entity_id"],
+                "category": case["category"],
+                "research_update_reason": "new_market_dislocation",
+                "new_document_id": document_id,
+                "dislocation_signal": _plain(dict(signal)) if signal is not None else None,
+                "prior_research": prior["output_json"] if prior is not None else None,
+                "market_context": context,
+                "EVIDENCE": evidence,
+            }
+        ),
+        as_of=as_of,
+        allowed_document_ids=set(document_ids),
+    )
+
+
+def _attach_dislocation_to_case(
+    conn: Connection,
+    *,
+    case_id: str,
+    document_id: str,
+    as_of: datetime,
+) -> None:
+    existing = conn.execute(
+        """
+        SELECT 1 FROM case_events
+        WHERE case_id = %s
+          AND event_type = 'dislocation_detected'
+          AND payload->>'document_id' = %s
+        LIMIT 1
+        """,
+        (case_id, document_id),
+    ).fetchone()
+    if existing is not None:
+        return
+    signal = conn.execute(
+        """
+        SELECT direction, daily_return, sigma_move, excess_return,
+               volume_ratio_20d, trading_date
+        FROM dislocation_signals
+        WHERE document_id = %s AND knowledge_time <= %s
+        ORDER BY knowledge_time DESC
+        LIMIT 1
+        """,
+        (document_id, as_of),
+    ).fetchone()
+    payload: dict[str, Any] = {"document_id": document_id}
+    if signal is not None:
+        payload.update(_plain(dict(signal)))
+    else:
+        # The parse worker can win the narrow race after store_document commits
+        # but before the structured signal row is inserted. Document metadata
+        # carries the same deterministic headline measurements.
+        document = conn.execute(
+            """
+            SELECT meta FROM documents
+            WHERE id = %s AND knowledge_time <= %s
+            """,
+            (document_id, as_of),
+        ).fetchone()
+        if document is not None:
+            meta = document["meta"] or {}
+            for key in (
+                "trading_date",
+                "daily_return",
+                "sigma_move",
+                "volume_ratio_20d",
+                "excess_return",
+            ):
+                if key in meta:
+                    payload[key] = meta[key]
+    conn.execute(
+        """
+        INSERT INTO case_events (id, case_id, event_type, actor, payload)
+        VALUES (%s, %s, 'dislocation_detected', 'system:dislocation_scanner', %s)
+        """,
+        (new_id(), case_id, jsonb(payload)),
+    )
+    enqueue(
+        "run_agent:dislocation",
+        {
+            "agent": "dislocation",
+            "case_id": case_id,
+            "document_id": document_id,
+        },
+        conn=conn,
+    )
 
 
 # ---------------------------------------------------------------- forecast
@@ -242,6 +406,17 @@ def handle_forecast(payload: dict[str, Any]) -> None:
         min_deadline=as_of + MIN_REVIEW_WINDOW,
     )
     assert isinstance(output, ForecastOutput)
+    auto_resolution = output.contract.auto_resolution
+    resolution_criteria = (
+        auto_resolution.canonical_criteria()
+        if auto_resolution is not None
+        else output.contract.resolution_criteria
+    )
+    resolution_source = (
+        auto_resolution.canonical_source()
+        if auto_resolution is not None
+        else output.contract.resolution_source
+    )
 
     with connection() as conn, conn.transaction():
         contract_id = new_id()
@@ -249,18 +424,21 @@ def handle_forecast(payload: dict[str, Any]) -> None:
             """
             INSERT INTO forecast_contracts (
               id, case_id, question, resolution_criteria, resolution_source,
-              deadline, created_from_agent_call, schema_version
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+              deadline, created_from_agent_call, schema_version, auto_resolution_spec
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 contract_id,
                 case_id,
                 output.contract.question,
-                output.contract.resolution_criteria,
-                output.contract.resolution_source,
+                resolution_criteria,
+                resolution_source,
                 output.contract.deadline,
                 call_id,
                 CONTRACT_SCHEMA_VERSION,
+                jsonb(auto_resolution.model_dump(mode="json"))
+                if auto_resolution is not None
+                else None,
             ),
         )
         conn.execute(

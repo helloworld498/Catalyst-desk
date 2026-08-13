@@ -3,9 +3,13 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path
 
-from desk.replay import replay
+from desk.replay import collect_document_ids, replay
 
 FIXTURE = Path(__file__).parent / "fixtures" / "case_fixture.sql"
+
+
+def test_replay_collects_dislocation_input_document():
+    assert collect_document_ids({"new_document_id": "doc_signal"}) == {"doc_signal"}
 
 
 def test_fixture_case_replays_and_missing_document_fails(conn):
