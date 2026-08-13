@@ -43,16 +43,19 @@ def enqueue(
     conn: Connection | None = None,
 ) -> str:
     job_id = new_id()
-    run_after = run_after or utcnow()
+    event_time = utcnow()
+    run_after = run_after or event_time
     params = (job_id, job_type, jsonb(payload), run_after)
     sql = "INSERT INTO jobs (id, job_type, payload, run_after) VALUES (%s, %s, %s, %s)"
 
     if conn is not None:
         conn.execute(sql, params)
+        _append_job_event(conn, job_id, job_type, "queued", event_time)
         return job_id
 
     with connection() as own_conn, own_conn.transaction():
         own_conn.execute(sql, params)
+        _append_job_event(own_conn, job_id, job_type, "queued", event_time)
     return job_id
 
 
@@ -70,7 +73,8 @@ def claim(worker_id: str) -> Job | None:
                   LIMIT 1
                 )
                 UPDATE jobs
-                SET state = 'running', locked_by = %s, locked_at = now()
+                SET state = 'running', locked_by = %s, locked_at = now(),
+                    knowledge_time = now()
                 WHERE id IN (SELECT id FROM next_job)
                 RETURNING id, job_type, payload, state, attempts, max_attempts,
                           run_after, locked_by, locked_at, last_error,
@@ -78,6 +82,15 @@ def claim(worker_id: str) -> Job | None:
                 """,
             (worker_id,),
         ).fetchone()
+        if row is not None:
+            _append_job_event(
+                conn,
+                row["id"],
+                row["job_type"],
+                "claimed",
+                utcnow(),
+                {"worker_id": worker_id, "attempts": row["attempts"]},
+            )
         return None if row is None else _job_from_row(row)
 
 
@@ -86,21 +99,29 @@ def heartbeat(job_id: str) -> None:
     calls) are not reaped as stale."""
     with connection() as conn, conn.transaction():
         conn.execute(
-            "UPDATE jobs SET locked_at = now() WHERE id = %s AND state = 'running'",
+            """
+            UPDATE jobs
+            SET locked_at = now(), knowledge_time = now()
+            WHERE id = %s AND state = 'running'
+            """,
             (job_id,),
         )
 
 
 def complete(job_id: str) -> None:
     with connection() as conn, conn.transaction():
-        conn.execute(
+        row = conn.execute(
             """
                 UPDATE jobs
-                SET state = 'done', finished_at = now(), locked_by = NULL, locked_at = NULL
+                SET state = 'done', finished_at = now(), locked_by = NULL, locked_at = NULL,
+                    knowledge_time = now()
                 WHERE id = %s
+                RETURNING job_type
                 """,
             (job_id,),
-        )
+        ).fetchone()
+        if row is not None:
+            _append_job_event(conn, job_id, row["job_type"], "completed", utcnow())
 
 
 def fail(job_id: str, error: str) -> None:
@@ -110,7 +131,7 @@ def fail(job_id: str, error: str) -> None:
 
 def _fail_locked(conn: Connection, job_id: str, error: str) -> None:
     row = conn.execute(
-        "SELECT attempts, max_attempts FROM jobs WHERE id = %s FOR UPDATE",
+        "SELECT job_type, attempts, max_attempts FROM jobs WHERE id = %s FOR UPDATE",
         (job_id,),
     ).fetchone()
     if row is None:
@@ -122,22 +143,40 @@ def _fail_locked(conn: Connection, job_id: str, error: str) -> None:
             """
             UPDATE jobs
             SET attempts = %s, state = 'dead', last_error = %s,
-                locked_by = NULL, locked_at = NULL, finished_at = now()
+                locked_by = NULL, locked_at = NULL, finished_at = now(),
+                knowledge_time = now()
             WHERE id = %s
             """,
             (attempts, error, job_id),
         )
+        _append_job_event(
+            conn,
+            job_id,
+            row["job_type"],
+            "dead",
+            utcnow(),
+            {"attempts": attempts, "error": error[:2000]},
+        )
         return
 
     backoff = timedelta(seconds=60 * (2 ** (attempts - 1)))
+    next_run = utcnow() + backoff
     conn.execute(
         """
         UPDATE jobs
         SET attempts = %s, state = 'queued', run_after = %s, last_error = %s,
-            locked_by = NULL, locked_at = NULL
+            locked_by = NULL, locked_at = NULL, knowledge_time = now()
         WHERE id = %s
         """,
-        (attempts, utcnow() + backoff, error, job_id),
+        (attempts, next_run, error, job_id),
+    )
+    _append_job_event(
+        conn,
+        job_id,
+        row["job_type"],
+        "retry_scheduled",
+        utcnow(),
+        {"attempts": attempts, "run_after": next_run.isoformat()},
     )
 
 
@@ -153,5 +192,31 @@ def reap_stale_locks() -> int:
                 """
         ).fetchall()
         for row in rows:
+            job = conn.execute(
+                "SELECT job_type FROM jobs WHERE id = %s",
+                (row["id"],),
+            ).fetchone()
+            if job is not None:
+                _append_job_event(
+                    conn, row["id"], job["job_type"], "reaped", utcnow()
+                )
             _fail_locked(conn, row["id"], "stale_lock")
         return len(rows)
+
+
+def _append_job_event(
+    conn: Connection,
+    job_id: str,
+    job_type: str,
+    event_type: str,
+    event_time: datetime,
+    payload: dict[str, Any] | None = None,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO job_events (
+          id, job_id, job_type, event_type, event_time, payload
+        ) VALUES (%s, %s, %s, %s, %s, %s)
+        """,
+        (new_id(), job_id, job_type, event_type, event_time, jsonb(payload or {})),
+    )

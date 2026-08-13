@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from desk.db.pool import connection
 from desk.ids import new_id
 from desk.ledger.documents import store_document
+from desk.operations.runs import run_source
 
 LOG = logging.getLogger(__name__)
 
@@ -335,7 +336,7 @@ def _json_ready(value: Any) -> Any:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
-    scan_dislocations()
+    run_source("dislocation_scanner", scan_dislocations)
 
 
 if __name__ == "__main__":

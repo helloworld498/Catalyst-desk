@@ -9,10 +9,12 @@ INSERT INTO documents (
 );
 
 INSERT INTO cases (
-  id, category, state, trigger_document_id, opened_at, policy_version
+  id, category, state, trigger_document_id, opened_at, policy_version,
+  event_time, knowledge_time
 ) VALUES (
   'TMT-20260709-EARNINGS-01', 'earnings', 'FORECASTED', 'doc_fixture',
-  '2026-07-09T13:02:00Z', 'v0'
+  '2026-07-09T13:02:00Z', 'v0', '2026-07-09T13:02:00Z',
+  '2026-07-09T13:02:00Z'
 );
 
 INSERT INTO case_events (id, case_id, event_type, actor, payload, knowledge_time)

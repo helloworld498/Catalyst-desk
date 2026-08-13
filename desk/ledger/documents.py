@@ -32,6 +32,8 @@ def store_document(
 ) -> str:
     digest = sha256_hex(raw)
     retrieved_time = utcnow()
+    event_time = publisher_time or retrieved_time
+    event_time_inferred = publisher_time is None
 
     with connection() as conn, conn.transaction():
         document_id = new_id()
@@ -41,8 +43,9 @@ def store_document(
             """
                 INSERT INTO documents (
                   id, entity_id, source_type, source_url, publisher_time,
-                  retrieved_time, content_sha256, raw_bytes, meta
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                  retrieved_time, event_time, event_time_inferred,
+                  content_sha256, raw_bytes, meta
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (content_sha256) DO NOTHING
                 RETURNING id
                 """,
@@ -53,6 +56,8 @@ def store_document(
                 source_url,
                 publisher_time,
                 retrieved_time,
+                event_time,
+                event_time_inferred,
                 digest,
                 raw,
                 jsonb(meta),

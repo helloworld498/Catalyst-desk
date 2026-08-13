@@ -12,6 +12,8 @@ from desk.ingest.edgar_poller import poll_edgar
 from desk.ingest.fmp_consensus import snapshot_consensus
 from desk.ingest.polygon_eod import snapshot_eod
 from desk.ledger.documents import parse_document, store_document
+from desk.operations.health import evaluate_health
+from desk.operations.runs import run_source
 from desk.pipeline.orchestrator import (
     handle_challenge,
     handle_forecast,
@@ -61,24 +63,37 @@ def handle_ingest_document(payload: dict[str, Any]) -> None:
 
 
 def handle_resolve_check(payload: dict[str, Any]) -> None:
-    mark_resolution_due()
-    auto_resolve_contracts()
+    def resolve() -> dict[str, int]:
+        due = mark_resolution_due()
+        auto = auto_resolve_contracts()
+        return {
+            "marked_due": due,
+            "auto_checked": auto.checked,
+            "auto_resolved": auto.resolved,
+            "auto_unresolved": auto.unresolved,
+        }
+
+    run_source("resolution", resolve)
 
 
 def handle_snapshot_eod(payload: dict[str, Any]) -> None:
-    snapshot_eod()
+    run_source("polygon_eod", snapshot_eod)
 
 
 def handle_snapshot_consensus(payload: dict[str, Any]) -> None:
-    snapshot_consensus()
+    run_source("fmp_consensus", snapshot_consensus)
 
 
 def handle_poll_edgar(payload: dict[str, Any]) -> None:
-    poll_edgar()
+    run_source("edgar", poll_edgar)
 
 
 def handle_scan_dislocations(payload: dict[str, Any]) -> None:
-    scan_dislocations()
+    run_source("dislocation_scanner", scan_dislocations)
+
+
+def handle_check_health(payload: dict[str, Any]) -> None:
+    evaluate_health()
 
 
 DISPATCH: dict[str, Handler] = {
@@ -96,6 +111,7 @@ DISPATCH: dict[str, Handler] = {
     "snapshot_consensus": handle_snapshot_consensus,
     "poll_edgar": handle_poll_edgar,
     "scan_dislocations": handle_scan_dislocations,
+    "check_health": handle_check_health,
 }
 
 

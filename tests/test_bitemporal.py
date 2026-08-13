@@ -22,7 +22,35 @@ LEDGER_TABLES = [
     "forecasts",
     "resolutions",
     "scores",
+    "alerts_sent",
+    "source_runs",
+    "job_events",
+    "health_reports",
+    "operational_alerts",
+    "operational_alert_deliveries",
 ]
+
+
+def test_every_fact_ledger_has_temporal_and_correction_columns(conn):
+    rows = conn.execute(
+        """
+        SELECT table_name,
+               bool_or(column_name = 'event_time') AS has_event_time,
+               bool_or(column_name = 'knowledge_time') AS has_knowledge_time,
+               bool_or(column_name = 'supersedes_id') AS has_supersedes_id
+        FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = ANY(%s)
+        GROUP BY table_name
+        """,
+        (LEDGER_TABLES,),
+    ).fetchall()
+    by_table = {row["table_name"]: row for row in rows}
+    assert set(by_table) == set(LEDGER_TABLES)
+    for table in LEDGER_TABLES:
+        assert by_table[table]["has_event_time"], table
+        assert by_table[table]["has_knowledge_time"], table
+        assert by_table[table]["has_supersedes_id"], table
 
 
 def test_bitemporal_consensus_read_filters_knowledge_time(conn):
@@ -153,6 +181,12 @@ def insert_minimal_ledger_rows(conn):
     )
     conn.execute(
         """
+        INSERT INTO alerts_sent (case_event_id, channel)
+        VALUES ('event_ledger', 'fixture')
+        """
+    )
+    conn.execute(
+        """
         INSERT INTO agent_calls (
           id, case_id, agent, model_id, prompt_sha256, prompt_text, input_json, valid
         ) VALUES (
@@ -187,6 +221,59 @@ def insert_minimal_ledger_rows(conn):
         """
         INSERT INTO scores (id, contract_id, forecast_id, brier, log_score)
         VALUES ('score_ledger', 'contract_ledger', 'forecast_ledger', 0.25, -0.69)
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO jobs (id, job_type, payload)
+        VALUES ('job_ledger', 'fixture', '{}'::jsonb)
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO job_events (
+          id, job_id, job_type, event_type, event_time, payload
+        ) VALUES (
+          'job_event_ledger', 'job_ledger', 'fixture', 'queued', now(), '{}'::jsonb
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO source_runs (
+          id, run_id, source, status, event_time, started_at, policy_version
+        ) VALUES (
+          'source_run_ledger', 'run_ledger', 'fixture', 'started', now(), now(), 'v1'
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO health_reports (
+          id, event_time, status, policy_version, fingerprint, checks
+        ) VALUES (
+          'health_ledger', now(), 'healthy', 'v1', 'healthy', '{}'::jsonb
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO operational_alerts (
+          id, event_time, alert_type, status, severity, fingerprint,
+          message, policy_version
+        ) VALUES (
+          'operational_alert_ledger', now(), 'fixture', 'open', 'warning',
+          'fixture', 'Fixture alert', 'v1'
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO operational_alert_deliveries (
+          id, alert_id, channel, event_time
+        ) VALUES (
+          'operational_delivery_ledger', 'operational_alert_ledger', 'fixture', now()
+        )
         """
     )
     conn.commit()

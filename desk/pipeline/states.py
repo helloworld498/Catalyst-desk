@@ -80,17 +80,22 @@ def _transition_locked(conn: Connection, case_id: str, to_state: State, actor: s
     if to_state not in ALLOWED[from_state]:
         raise ValueError(f"invalid case transition: {from_state} -> {to_state}")
 
-    conn.execute("UPDATE cases SET state = %s WHERE id = %s", (to_state.value, case_id))
+    event_time = conn.execute("SELECT now() AS now").fetchone()["now"]
+    conn.execute(
+        "UPDATE cases SET state = %s, knowledge_time = %s WHERE id = %s",
+        (to_state.value, event_time, case_id),
+    )
     conn.execute(
         """
-        INSERT INTO case_events (id, case_id, event_type, actor, payload)
-        VALUES (%s, %s, 'state_change', %s, %s)
+        INSERT INTO case_events (id, case_id, event_type, actor, payload, event_time)
+        VALUES (%s, %s, 'state_change', %s, %s, %s)
         """,
         (
             new_id(),
             case_id,
             actor,
             jsonb({"from": from_state.value, "to": to_state.value}),
+            event_time,
         ),
     )
 
@@ -126,18 +131,34 @@ def _create_case_locked(
     ).fetchone()
     nn = int(row["n"]) + 1
     case_id = f"{prefix}{nn:02d}"
+    event_time = conn.execute("SELECT now() AS now").fetchone()["now"]
     conn.execute(
         """
-        INSERT INTO cases (id, entity_id, category, state, trigger_document_id)
-        VALUES (%s, %s, %s, %s, %s)
+        INSERT INTO cases (
+          id, entity_id, category, state, trigger_document_id,
+          event_time, knowledge_time
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s)
         """,
-        (case_id, entity_id, category, State.TRIGGERED.value, trigger_document_id),
+        (
+            case_id,
+            entity_id,
+            category,
+            State.TRIGGERED.value,
+            trigger_document_id,
+            event_time,
+            event_time,
+        ),
     )
     conn.execute(
         """
-        INSERT INTO case_events (id, case_id, event_type, actor, payload)
-        VALUES (%s, %s, 'state_change', 'system', %s)
+        INSERT INTO case_events (id, case_id, event_type, actor, payload, event_time)
+        VALUES (%s, %s, 'state_change', 'system', %s, %s)
         """,
-        (new_id(), case_id, jsonb({"from": None, "to": State.TRIGGERED.value})),
+        (
+            new_id(),
+            case_id,
+            jsonb({"from": None, "to": State.TRIGGERED.value}),
+            event_time,
+        ),
     )
     return case_id

@@ -90,6 +90,46 @@ def test_citation_outside_evidence_set_rejected(conn, monkeypatch):
     assert all(not row["valid"] for row in calls)
 
 
+def test_future_event_is_rejected_even_when_already_known(conn, monkeypatch):
+    as_of = datetime.now(UTC)
+    future_event = as_of + timedelta(days=1)
+    conn.execute(
+        """
+        INSERT INTO documents (
+          id, source_type, source_url, publisher_time, retrieved_time,
+          event_time, knowledge_time, content_sha256, raw_bytes, parsed_text,
+          parser_version, meta
+        ) VALUES (
+          'doc_future', 'manual', 'fixture://future', %s, %s, %s, %s,
+          'futurehash', decode('667574757265', 'hex'), 'quote', 'fixture', '{}'::jsonb
+        )
+        """,
+        (future_event, as_of, future_event, as_of - timedelta(seconds=1)),
+    )
+    conn.commit()
+    monkeypatch.setattr(
+        "desk.agents.runner.call_anthropic",
+        _fake_llm(research_payload("case_x", "doc_future")),
+    )
+
+    with pytest.raises(AgentValidationError) as err:
+        run_agent(
+            "research",
+            None,
+            AgentInput(EVIDENCE="quote"),
+            as_of=as_of,
+            allowed_document_ids={"doc_future"},
+        )
+
+    assert "event_time is after agent cutoff" in str(err.value)
+    calls = conn.execute(
+        "SELECT valid, input_manifest FROM agent_calls WHERE agent = 'research'"
+    ).fetchall()
+    assert len(calls) == 2
+    assert all(not row["valid"] for row in calls)
+    assert all(row["input_manifest"]["as_of"] == as_of.isoformat() for row in calls)
+
+
 def test_case_id_echo_mismatch_rejected(conn, monkeypatch):
     conn.execute(
         "INSERT INTO cases (id, category, state) VALUES ('case_echo', 'earnings', 'RESEARCHING')"

@@ -157,3 +157,26 @@ def test_dislocation_alert_includes_move_details(conn, telegram_env):
     assert "move -9.2%" in messages[0]
     assert "3.1 sigma" in messages[0]
     assert "volume 2.8x" in messages[0]
+
+
+def test_operational_alert_sends_once(conn, telegram_env):
+    conn.execute(
+        """
+        INSERT INTO operational_alerts (
+          id, event_time, alert_type, status, severity, fingerprint,
+          message, payload, policy_version
+        ) VALUES (
+          'ops_alert', now(), 'health', 'open', 'warning', 'fingerprint',
+          'Catalyst Desk operational health degraded: source:edgar',
+          '{"checks":{"source:edgar":{"message":"latest source run is stale"}}}'::jsonb,
+          'test'
+        )
+        """
+    )
+    conn.commit()
+
+    messages: list[str] = []
+    assert run_once(send=messages.append) == 1
+    assert "Operational health WARNING" in messages[0]
+    assert "source:edgar" in messages[0]
+    assert run_once(send=messages.append) == 0

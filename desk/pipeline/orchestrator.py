@@ -56,7 +56,7 @@ def _db_now(conn: Connection) -> datetime:
     """Live handlers take as_of from the DB clock — the same authority that
     stamps knowledge_time — so a row written a moment ago can never be
     invisible to its own follow-up job due to app/DB clock skew."""
-    return conn.execute("SELECT now() AS now").fetchone()["now"]
+    return conn.execute("SELECT now() AS now").fetchone()["now"].astimezone(UTC)
 
 
 # ---------------------------------------------------------------- triage
@@ -381,7 +381,7 @@ def handle_forecast(payload: dict[str, Any]) -> None:
         if state != State.RESEARCHING:
             LOG.info("forecast skipped case_id=%s state=%s", case_id, state)
             return
-        research = _latest_agent_output(conn, case_id, "research")
+        research = _latest_agent_output(conn, case_id, "research", as_of)
         document_ids = _case_document_ids(conn, case, as_of)
         evidence = build_document_evidence(conn, document_ids, as_of)
         context = market_context(conn, case["entity_id"], as_of)
@@ -424,8 +424,9 @@ def handle_forecast(payload: dict[str, Any]) -> None:
             """
             INSERT INTO forecast_contracts (
               id, case_id, question, resolution_criteria, resolution_source,
-              deadline, created_from_agent_call, schema_version, auto_resolution_spec
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+              deadline, created_from_agent_call, schema_version, auto_resolution_spec,
+              event_time, policy_version
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 contract_id,
@@ -439,14 +440,17 @@ def handle_forecast(payload: dict[str, Any]) -> None:
                 jsonb(auto_resolution.model_dump(mode="json"))
                 if auto_resolution is not None
                 else None,
+                as_of,
+                "forecast-policy-v1",
             ),
         )
         conn.execute(
             """
             INSERT INTO forecasts (
               id, contract_id, probability, abstained, abstain_reason,
-              scenario_json, evidence_document_ids, agent_call_id, schema_version
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+              scenario_json, evidence_document_ids, agent_call_id, schema_version,
+              event_time, policy_version
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 new_id(),
@@ -458,6 +462,8 @@ def handle_forecast(payload: dict[str, Any]) -> None:
                 output.evidence_document_ids,
                 call_id,
                 CONTRACT_SCHEMA_VERSION,
+                as_of,
+                "forecast-policy-v1",
             ),
         )
         # Transition inside the same transaction: a redelivered job sees
@@ -505,7 +511,7 @@ def handle_challenge(payload: dict[str, Any]) -> None:
                 """,
                 (contract["id"], as_of),
             ).fetchone()
-        research = _latest_agent_output(conn, case_id, "research")
+        research = _latest_agent_output(conn, case_id, "research", as_of)
         document_ids = _case_document_ids(conn, case, as_of)
         evidence = build_document_evidence(conn, document_ids, as_of)
 
@@ -527,7 +533,7 @@ def handle_challenge(payload: dict[str, Any]) -> None:
     assert isinstance(output, CounterThesis)
 
     with connection() as conn, conn.transaction():
-        _maybe_revise_forecast(conn, contract, forecast, output, call_id)
+        _maybe_revise_forecast(conn, contract, forecast, output, call_id, as_of)
         transition(case_id, State.CHALLENGED, "agent:challenge", conn=conn)
     transition(case_id, State.IN_REVIEW, "system")
 
@@ -538,6 +544,7 @@ def _maybe_revise_forecast(
     base: dict[str, Any] | None,
     challenge: CounterThesis,
     call_id: str,
+    event_time: datetime,
 ) -> None:
     """Apply a challenge's suggested adjustment as an append-only forecast
     revision. The original row (p0) is preserved; scoring picks the latest
@@ -567,8 +574,9 @@ def _maybe_revise_forecast(
         """
         INSERT INTO forecasts (
           id, contract_id, probability, abstained, scenario_json,
-          evidence_document_ids, agent_call_id, schema_version, revision_of
-        ) VALUES (%s, %s, %s, false, NULL, %s, %s, %s, %s)
+          evidence_document_ids, agent_call_id, schema_version, revision_of,
+          event_time, policy_version, supersedes_id
+        ) VALUES (%s, %s, %s, false, NULL, %s, %s, %s, %s, %s, %s, %s)
         """,
         (
             new_id(),
@@ -577,6 +585,9 @@ def _maybe_revise_forecast(
             evidence_ids,
             call_id,
             CONTRACT_SCHEMA_VERSION,
+            base["id"],
+            event_time,
+            "forecast-policy-v1",
             base["id"],
         ),
     )
@@ -592,15 +603,21 @@ def _case(conn: Connection, case_id: str) -> dict[str, Any]:
     return dict(row)
 
 
-def _latest_agent_output(conn: Connection, case_id: str, agent: str) -> dict[str, Any]:
+def _latest_agent_output(
+    conn: Connection,
+    case_id: str,
+    agent: str,
+    as_of: datetime,
+) -> dict[str, Any]:
     row = conn.execute(
         """
         SELECT output_json FROM agent_calls
         WHERE case_id = %s AND agent = %s AND valid
+          AND knowledge_time <= %s
         ORDER BY knowledge_time DESC
         LIMIT 1
         """,
-        (case_id, agent),
+        (case_id, agent, as_of),
     ).fetchone()
     if row is None:
         raise ValueError(f"no valid {agent} output for case: {case_id}")
@@ -622,10 +639,11 @@ def _case_document_ids(
             WHERE entity_id = %s
               AND parsed_text IS NOT NULL
               AND knowledge_time <= %s
+              AND event_time <= %s
             ORDER BY COALESCE(publisher_time, retrieved_time) DESC
             LIMIT %s
             """,
-            (case["entity_id"], as_of, EVIDENCE_DOC_LIMIT),
+            (case["entity_id"], as_of, as_of, EVIDENCE_DOC_LIMIT),
         ).fetchall()
         ids.extend(row["id"] for row in rows)
     return list(dict.fromkeys(ids))
@@ -642,9 +660,9 @@ def build_document_evidence(
             """
             SELECT parsed_text, raw_bytes, source_url, source_type, meta
             FROM documents
-            WHERE id = %s AND knowledge_time <= %s
+            WHERE id = %s AND knowledge_time <= %s AND event_time <= %s
             """,
-            (document_id, as_of),
+            (document_id, as_of, as_of),
         ).fetchone()
         if row is None or row["parsed_text"] is None:
             continue
@@ -669,33 +687,35 @@ def market_context(
         return {"macro_calendar": macro}
     price = conn.execute(
         """
-        SELECT trading_date, close, vwap
+        SELECT id, trading_date, event_time, knowledge_time, close, vwap
         FROM price_snapshots
-        WHERE entity_id = %s AND knowledge_time <= %s
+        WHERE entity_id = %s AND knowledge_time <= %s AND event_time <= %s
         ORDER BY trading_date DESC, knowledge_time DESC
         LIMIT 1
         """,
-        (entity_id, as_of),
+        (entity_id, as_of, as_of),
     ).fetchone()
     options = conn.execute(
         """
-        SELECT trading_date, atm_iv_30d, implied_move_next_earnings, put_call_oi_ratio
+        SELECT id, trading_date, event_time, knowledge_time, atm_iv_30d,
+               implied_move_next_earnings, put_call_oi_ratio
         FROM option_surface_snapshots
-        WHERE entity_id = %s AND knowledge_time <= %s
+        WHERE entity_id = %s AND knowledge_time <= %s AND event_time <= %s
         ORDER BY trading_date DESC, knowledge_time DESC
         LIMIT 1
         """,
-        (entity_id, as_of),
+        (entity_id, as_of, as_of),
     ).fetchone()
     consensus = conn.execute(
         """
         SELECT DISTINCT ON (metric, fiscal_period)
-          metric, fiscal_period, mean, median, high, low, n_analysts
+          id, event_time, knowledge_time, metric, fiscal_period,
+          mean, median, high, low, n_analysts
         FROM consensus_snapshots
-        WHERE entity_id = %s AND knowledge_time <= %s
+        WHERE entity_id = %s AND knowledge_time <= %s AND event_time <= %s
         ORDER BY metric, fiscal_period, knowledge_time DESC
         """,
-        (entity_id, as_of),
+        (entity_id, as_of, as_of),
     ).fetchall()
     return {
         "price": _plain(dict(price)) if price is not None else None,
@@ -708,7 +728,8 @@ def market_context(
 def macro_calendar(conn: Connection, as_of: datetime) -> list[dict[str, Any]]:
     rows = conn.execute(
         """
-        SELECT id, event_type, event_name, event_time, source_url, details
+        SELECT id, event_type, event_name, event_time, knowledge_time,
+               source_url, details
         FROM macro_events event
         WHERE event.knowledge_time <= %s
           AND event.event_time >= %s

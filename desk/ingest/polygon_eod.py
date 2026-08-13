@@ -13,6 +13,7 @@ from desk.db.json import jsonb
 from desk.db.pool import connection
 from desk.ids import new_id
 from desk.ingest._ratelimit import polygon_bucket
+from desk.operations.runs import run_source
 
 LOG = logging.getLogger(__name__)
 BASE_URL = "https://api.polygon.io"
@@ -138,6 +139,13 @@ def snapshot_eod(
 def now_eastern_date(now: datetime | None = None) -> date:
     now = now or datetime.now(UTC)
     return now.astimezone(EASTERN).date()
+
+
+def market_close_time(trading_date: date) -> datetime:
+    local_close = datetime.combine(
+        trading_date, datetime.min.time().replace(hour=16), EASTERN
+    )
+    return local_close.astimezone(UTC)
 
 
 def backfill_prices(days: int = 60) -> None:
@@ -350,13 +358,15 @@ def write_price_snapshot(conn, entity_id: str, trading_date: date, raw: dict) ->
         conn.execute(
             """
             INSERT INTO price_snapshots (
-              id, entity_id, trading_date, open, high, low, close, volume, vwap, raw
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+              id, entity_id, trading_date, event_time, open, high, low, close,
+              volume, vwap, raw
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 new_id(),
                 entity_id,
                 trading_date,
+                market_close_time(trading_date),
                 raw.get("o"),
                 raw.get("h"),
                 raw.get("l"),
@@ -379,9 +389,9 @@ def write_option_snapshot(
         conn.execute(
             """
             INSERT INTO option_surface_snapshots (
-              id, entity_id, trading_date, atm_iv_30d,
+              id, entity_id, trading_date, event_time, atm_iv_30d,
               implied_move_next_earnings, put_call_oi_ratio, raw
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ) VALUES (%s, %s, %s, now(), %s, %s, %s, %s)
             """,
             (
                 new_id(),
@@ -542,9 +552,18 @@ def main(argv: list[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
     if args.backfill_days:
-        backfill_prices(args.backfill_days)
+        run_source(
+            "polygon_eod_backfill",
+            lambda: backfill_prices(args.backfill_days),
+        )
     else:
-        snapshot_eod(args.trading_date, include_options=not args.prices_only)
+        run_source(
+            "polygon_eod",
+            lambda: snapshot_eod(
+                args.trading_date,
+                include_options=not args.prices_only,
+            ),
+        )
 
 
 if __name__ == "__main__":

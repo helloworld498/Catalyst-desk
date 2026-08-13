@@ -8,4 +8,5 @@
 */10 10-22 * * 1-5 cd /home/ubuntu/Goldman-stanley-TMT && /home/ubuntu/.local/bin/uv run python -m desk.jobs.poll_edgar >> /home/ubuntu/Goldman-stanley-TMT/logs/cron.log 2>&1
 0 23 * * 1-5   cd /home/ubuntu/Goldman-stanley-TMT && /home/ubuntu/.local/bin/uv run python -m desk.jobs.resolve_contracts >> /home/ubuntu/Goldman-stanley-TMT/logs/cron.log 2>&1
 */2 * * * *    cd /home/ubuntu/Goldman-stanley-TMT && /home/ubuntu/.local/bin/uv run python -m desk.jobs.send_alerts >> /home/ubuntu/Goldman-stanley-TMT/logs/cron.log 2>&1
+*/5 * * * *    cd /home/ubuntu/Goldman-stanley-TMT && /home/ubuntu/.local/bin/uv run python -m desk.jobs.check_health >> /home/ubuntu/Goldman-stanley-TMT/logs/cron.log 2>&1
 # worker + API run under systemd (ops/catalyst-worker.service, ops/catalyst-api.service), not cron

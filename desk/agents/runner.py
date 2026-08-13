@@ -4,7 +4,7 @@ import contextlib
 import json
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +34,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PROMPT_DIR = ROOT / "desk" / "agents" / "prompts"
 MODELS_PATH = ROOT / "config" / "models.yaml"
 WIRE_JSON_SUFFIX = "\n\nReturn JSON only."
+AGENT_POLICY_VERSION = "agent-runtime-v1"
 
 # Marker that separates the stable task prompt (role/rules/schema) from the
 # per-call payload (input_json + EVIDENCE). Must appear verbatim in every
@@ -115,12 +116,22 @@ def run_agent(
         if output is not None:
             if case_id is not None:
                 with connection() as conn, conn.transaction():
+                    event_time = as_of or conn.execute(
+                        "SELECT now() AS now"
+                    ).fetchone()["now"]
                     conn.execute(
                         """
-                            INSERT INTO case_events (id, case_id, event_type, actor, payload)
-                            VALUES (%s, %s, 'agent_output', %s, %s)
+                            INSERT INTO case_events (
+                              id, case_id, event_type, actor, payload, event_time
+                            ) VALUES (%s, %s, 'agent_output', %s, %s, %s)
                             """,
-                        (new_id(), case_id, agent, jsonb(output.model_dump(mode="json"))),
+                        (
+                            new_id(),
+                            case_id,
+                            agent,
+                            jsonb(output.model_dump(mode="json")),
+                            event_time,
+                        ),
                     )
             return output, call_id
         retry_error = error
@@ -202,8 +213,20 @@ def _invoke_validate_log(
     # remain represented by the stable system/user split in input_json.
     prompt_text = f"{system}\n\n{user}{WIRE_JSON_SUFFIX}"
     cache_key = f"desk-{agent}-{model_id}-{sha256_hex(system.encode())[:16]}"
+    with connection() as conn:
+        as_of = (
+            as_of or conn.execute("SELECT now() AS now").fetchone()["now"]
+        ).astimezone(UTC)
+    input_manifest = _base_input_manifest(input_obj, as_of)
 
     try:
+        with connection() as conn:
+            input_manifest = build_input_manifest(
+                conn,
+                input_obj,
+                allowed_document_ids=allowed_document_ids or set(),
+                as_of=as_of,
+            )
         call = _resolve_llm_call(provider=provider, use_batch=use_batch)
         text, input_tokens, output_tokens, cost_usd = _unpack_llm_result(
             call(
@@ -268,9 +291,12 @@ def _invoke_validate_log(
                 INSERT INTO agent_calls (
                   id, case_id, agent, model_id, prompt_sha256, prompt_text,
                   input_json, output_json, valid, error, input_tokens,
-                  output_tokens, cost_usd, latency_ms
+                  output_tokens, cost_usd, latency_ms, event_time,
+                  prompt_version, output_schema_version, policy_version,
+                  model_config_sha256, input_manifest
                 ) VALUES (
-                  %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                  %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                  %s, %s, %s, %s, %s, %s
                 )
                 """,
             (
@@ -288,6 +314,16 @@ def _invoke_validate_log(
                 output_tokens,
                 cost_usd,
                 latency_ms,
+                as_of,
+                sha256_hex(system.encode("utf-8")),
+                sha256_hex(
+                    json.dumps(output_model.model_json_schema(), sort_keys=True).encode(
+                        "utf-8"
+                    )
+                ),
+                AGENT_POLICY_VERSION,
+                sha256_hex(MODELS_PATH.read_bytes()),
+                jsonb(input_manifest),
             ),
         )
     return output, error, call_id
@@ -299,6 +335,84 @@ def _unpack_llm_result(result: LLMResult) -> tuple[str, int | None, int | None, 
         text, input_tokens, output_tokens = result
         return text, input_tokens, output_tokens, None
     return result
+
+
+def build_input_manifest(
+    conn,
+    input_obj: BaseModel,
+    *,
+    allowed_document_ids: set[str],
+    as_of: datetime,
+) -> dict[str, Any]:
+    documents: list[dict[str, Any]] = []
+    for document_id in sorted(allowed_document_ids):
+        row = conn.execute(
+            """
+            SELECT id, content_sha256, event_time, event_time_inferred,
+                   knowledge_time
+            FROM documents
+            WHERE id = %s AND knowledge_time <= %s
+            """,
+            (document_id, as_of),
+        ).fetchone()
+        if row is None:
+            continue
+        if row["event_time"] > as_of:
+            raise ValueError(
+                f"document event_time is after agent cutoff: {document_id} "
+                f"({row['event_time'].isoformat()} > {as_of.isoformat()})"
+            )
+        documents.append(
+            {
+                "id": row["id"],
+                "content_sha256": row["content_sha256"],
+                "event_time": row["event_time"].isoformat(),
+                "event_time_inferred": row["event_time_inferred"],
+                "knowledge_time": row["knowledge_time"].isoformat(),
+            }
+        )
+    manifest = _base_input_manifest(input_obj, as_of)
+    manifest["documents"] = documents
+    return manifest
+
+
+def _base_input_manifest(input_obj: BaseModel, as_of: datetime) -> dict[str, Any]:
+    input_json = input_obj.model_dump(mode="json")
+    return {
+        "as_of": as_of.isoformat(),
+        "input_sha256": sha256_hex(
+            json.dumps(input_json, sort_keys=True, separators=(",", ":")).encode(
+                "utf-8"
+            )
+        ),
+        "documents": [],
+        "source_rows": _manifest_source_rows(input_json),
+    }
+
+
+def _manifest_source_rows(value: Any, path: str = "$") -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    if isinstance(value, dict):
+        if isinstance(value.get("id"), str) and value.get("knowledge_time"):
+            rows.append(
+                {
+                    "path": path,
+                    "id": value["id"],
+                    "event_time": value.get("event_time"),
+                    "knowledge_time": value["knowledge_time"],
+                    "value_sha256": sha256_hex(
+                        json.dumps(value, sort_keys=True, separators=(",", ":")).encode(
+                            "utf-8"
+                        )
+                    ),
+                }
+            )
+        for key, child in value.items():
+            rows.extend(_manifest_source_rows(child, f"{path}.{key}"))
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            rows.extend(_manifest_source_rows(child, f"{path}[{index}]"))
+    return rows
 
 
 def _request_params(
@@ -541,7 +655,8 @@ def referential_checks(
         for document_id in doc_ids:
             row = conn.execute(
                 """
-                SELECT parsed_text, raw_bytes, source_url, source_type, meta
+                SELECT parsed_text, raw_bytes, source_url, source_type, meta,
+                       event_time
                 FROM documents
                 WHERE id = %s AND knowledge_time <= %s
                 """,
@@ -549,6 +664,10 @@ def referential_checks(
             ).fetchone()
             if row is None:
                 raise ValueError(f"document_id does not exist as of {as_of}: {document_id}")
+            if row["event_time"] > as_of:
+                raise ValueError(
+                    f"document event_time is after agent cutoff: {document_id}"
+                )
             documents[document_id] = document_text_for_agents(
                 raw=bytes(row["raw_bytes"]),
                 parsed_text=row["parsed_text"],

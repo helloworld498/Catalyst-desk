@@ -10,6 +10,7 @@ from config.settings import get_settings
 from desk.db.pool import connection
 from desk.ingest._ratelimit import edgar_bucket
 from desk.ledger.documents import store_document
+from desk.operations.runs import run_source
 
 LOG = logging.getLogger(__name__)
 SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik}.json"
@@ -177,7 +178,7 @@ def edgar_get_bytes(client: httpx.Client, url: str) -> bytes:
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    poll_edgar()
+    run_source("edgar", poll_edgar)
 
 
 if __name__ == "__main__":

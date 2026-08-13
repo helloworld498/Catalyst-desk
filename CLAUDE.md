@@ -112,22 +112,21 @@ Handlers are idempotent against at-least-once job delivery (state-checked).
   baselines, inclusion rules, ~350-resolution power reality). Raw mean
   Brier is not skill; never claim skill without baseline-relative numbers.
 
-## Prioritized backlog (updated 2026-07-14, in order)
+## Prioritized backlog (updated 2026-08-13, in order)
 
 1. **Transcripts ingestion** (FMP) — earnings calls are the #1 junior-analyst
    workload; prerequisite for earnings-night flow.
-2. **Ops hardening** — worker service definition, DB-aware healthz, queue
-   age/dead-job metrics + alerts, backups; deterministic execution keys +
-   batch provider-request-id resume before flipping `batch: true`.
-3. **Replay → audit-reconstruction upgrade** — store input row hashes +
-   code/prompt/config versions per call; verify prompt hashes; event-sourced
-   case state (review doc P1).
+2. **Morning Brief** — now implementable on top of operationally observable,
+   point-in-time-safe ledgers.
+3. **Backups + batch resume** — encrypted Postgres backup/restore drill;
+   deterministic execution keys + provider-request-id resume before enabling
+   `batch: true`.
 4. **Scout agent** (pull side) — per-case web search/fetch; everything it
    reads is stored as a document before citation.
 5. **Shadow debate experiment** (per evaluation-protocol arms A-D) — needs a
    DeepSeek/OpenAI-compatible provider seam + forecast_initial/revision
    split. Shadow-only until the power target; NOT an architecture rewrite.
-6. **Morning Brief**, **KPI ledger**, earnings-night flow, expectation-gap
+6. **KPI ledger**, earnings-night flow, expectation-gap
    screen, benchmark report page. See roadmap doc.
 7. Option-chain storage diet (derived fields + compressed raw artifact) and
     a properly interpolated 30-day IV.
@@ -140,6 +139,10 @@ Telegram alerts: DONE 2026-07-14.
 Dislocation scanner (>2σ vs prior 60-return vol, no open case → auto-triage):
 DONE 2026-07-14.
 Macro calendar (remaining 2026 CPI/FOMC/jobs → `market_context`): DONE 2026-07-14.
+Operational truth (DB-aware readiness, source/job run ledgers, conservative
+health alerts): DONE 2026-08-13.
+Replay/audit reconstruction (event times, manifests, hashes, versions,
+event-sourced state): DONE 2026-08-13.
 
 ## Deferred / non-goals reaffirmed
 

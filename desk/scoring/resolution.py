@@ -9,8 +9,12 @@ from typing import Any
 from desk.db.json import jsonb
 from desk.db.pool import connection
 from desk.ids import new_id
+from desk.operations.runs import run_source
 from desk.pipeline.states import State, transition
 from desk.scoring.calibration import brier, log_score
+
+AUTO_RESOLVER_VERSION = "auto-resolution-v1"
+SCORING_VERSION = "binary-scoring-v1"
 
 
 def utcnow() -> datetime:
@@ -93,6 +97,8 @@ def record_resolution(
     resolution_document_id: str | None,
     resolved_by: str,
     evidence_json: dict[str, Any] | None = None,
+    event_time: datetime | None = None,
+    resolver_version: str | None = None,
 ) -> str:
     if not (
         resolved_by.startswith("human:")
@@ -105,6 +111,12 @@ def record_resolution(
         raise ValueError("non-voided resolutions require an outcome")
 
     with connection() as conn, conn.transaction():
+        event_time = event_time or conn.execute("SELECT now() AS now").fetchone()["now"]
+        resolver_version = resolver_version or (
+            AUTO_RESOLVER_VERSION
+            if resolved_by == "system:auto-resolution-v1"
+            else "human-resolution-v1"
+        )
         contract = conn.execute(
             """
                 SELECT fc.*, c.state
@@ -138,8 +150,9 @@ def record_resolution(
             """
                 INSERT INTO resolutions (
                   id, contract_id, outcome, voided, void_reason,
-                  resolution_document_id, resolved_by, evidence_json
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                  resolution_document_id, resolved_by, evidence_json,
+                  event_time, resolver_version
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
             (
                 resolution_id,
@@ -150,6 +163,8 @@ def record_resolution(
                 resolution_document_id,
                 resolved_by,
                 jsonb(evidence_json) if evidence_json is not None else None,
+                event_time,
+                resolver_version,
             ),
         )
         conn.execute(
@@ -204,8 +219,10 @@ def record_resolution(
                 p = float(forecast["probability"])
                 conn.execute(
                     """
-                        INSERT INTO scores (id, contract_id, forecast_id, brier, log_score)
-                        VALUES (%s, %s, %s, %s, %s)
+                        INSERT INTO scores (
+                          id, contract_id, forecast_id, brier, log_score,
+                          event_time, scoring_version
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s)
                         """,
                     (
                         score_id,
@@ -213,6 +230,8 @@ def record_resolution(
                         forecast["id"],
                         brier(p, bool(outcome)),
                         log_score(p, bool(outcome)),
+                        event_time,
+                        SCORING_VERSION,
                     ),
                 )
                 conn.execute(
@@ -301,6 +320,7 @@ def auto_resolve_contracts(*, as_of: datetime | None = None) -> AutoResolutionRe
             resolved_by="system:auto-resolution-v1",
             evidence_json={
                 **evidence,
+                "event_time": evidence["event_time"].isoformat(),
                 "source": spec["source"],
                 "metric": spec["metric"],
                 "operator": spec["operator"],
@@ -308,6 +328,8 @@ def auto_resolve_contracts(*, as_of: datetime | None = None) -> AutoResolutionRe
                 "observation_date": spec["observation_date"].isoformat(),
                 "as_of": as_of.isoformat(),
             },
+            event_time=evidence["event_time"],
+            resolver_version=AUTO_RESOLVER_VERSION,
         )
         resolved += 1
     return AutoResolutionResult(
@@ -352,7 +374,7 @@ def _find_auto_evidence(
         with connection() as conn:
             row = conn.execute(
                 """
-                SELECT id, close, knowledge_time
+                SELECT id, close, event_time, knowledge_time
                 FROM price_snapshots
                 WHERE entity_id = %s
                   AND trading_date = %s
@@ -370,6 +392,7 @@ def _find_auto_evidence(
             "document_id": None,
             "observed_value": str(row["close"]),
             "evidence_knowledge_time": row["knowledge_time"].isoformat(),
+            "event_time": row["event_time"],
         }
 
     source_key = {
@@ -379,7 +402,7 @@ def _find_auto_evidence(
     with connection() as conn:
         documents = conn.execute(
             """
-            SELECT id, parsed_text, knowledge_time
+            SELECT id, parsed_text, event_time, knowledge_time
             FROM documents
             WHERE entity_id = %s
               AND source_type = 'vendor_note'
@@ -404,6 +427,7 @@ def _find_auto_evidence(
                     "document_id": document["id"],
                     "observed_value": str(item[source_key]),
                     "evidence_knowledge_time": document["knowledge_time"].isoformat(),
+                    "event_time": document["event_time"],
                 }
     return None
 
@@ -418,15 +442,19 @@ def _compare(observed: Decimal, threshold: Decimal, operator: str) -> bool:
 
 
 def main() -> None:
-    due = mark_resolution_due()
-    auto = auto_resolve_contracts()
-    print(
-        {
+    def resolve() -> dict[str, int]:
+        due = mark_resolution_due()
+        auto = auto_resolve_contracts()
+        return {
             "marked_due": due,
             "auto_checked": auto.checked,
             "auto_resolved": auto.resolved,
             "auto_unresolved": auto.unresolved,
         }
+
+    result = run_source("resolution", resolve)
+    print(
+        result
     )
 
 

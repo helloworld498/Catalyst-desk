@@ -14,7 +14,7 @@ from desk.api.status import router as status_router
 
 # /dash serves a static HTML shell with no data in it; every data call the
 # page makes goes through the authenticated JSON endpoints.
-AUTH_EXEMPT_PATHS = {"/healthz", "/dash"}
+AUTH_EXEMPT_PATHS = {"/healthz", "/livez", "/dash"}
 DASH_PATH = Path(__file__).resolve().parents[2] / "dash" / "index.html"
 
 

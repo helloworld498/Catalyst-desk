@@ -40,8 +40,12 @@ def category_feedback(conn: Connection, category: str, as_of: datetime) -> dict[
             JOIN cases c ON c.id = fc.case_id
             WHERE r.outcome IS NOT NULL
               AND s.knowledge_time <= %s
+              AND f.knowledge_time <= %s
+              AND r.knowledge_time <= %s
+              AND fc.knowledge_time <= %s
+              AND c.knowledge_time <= %s
         """
-        params: list[Any] = [as_of]
+        params: list[Any] = [as_of] * 5
         if where_category:
             sql += " AND c.category = %s"
             params.append(category)

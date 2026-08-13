@@ -12,6 +12,7 @@ from desk.db.json import jsonb
 from desk.db.pool import connection
 from desk.ids import new_id
 from desk.ledger.documents import store_document
+from desk.operations.runs import run_source
 from desk.pipeline.queue import enqueue
 
 LOG = logging.getLogger(__name__)
@@ -28,6 +29,7 @@ def snapshot_consensus(as_of_date: date | None = None) -> None:
     if not settings.fmp_api_key:
         raise RuntimeError("FMP_API_KEY is required")
     as_of_date = as_of_date or utcnow().date()
+    event_time = utcnow()
 
     with httpx.Client(timeout=60) as client, connection() as conn:
         universe = load_universe(conn, utcnow())
@@ -45,8 +47,12 @@ def snapshot_consensus(as_of_date: date | None = None) -> None:
                 {"symbol": ticker},
             )
             calendar = upcoming_calendar(earnings, as_of_date)
-            write_earnings_rows(conn, entity_id, as_of_date, calendar)
-            write_price_target_row(conn, entity_id, as_of_date, price_target)
+            write_earnings_rows(
+                conn, entity_id, as_of_date, calendar, event_time=event_time
+            )
+            write_price_target_row(
+                conn, entity_id, as_of_date, price_target, event_time=event_time
+            )
             enqueue_if_earnings_changed(conn, entity_id, ticker, calendar)
 
 
@@ -90,7 +96,12 @@ def upcoming_calendar(earnings: list[dict], as_of_date: date) -> list[dict]:
 
 
 def write_earnings_rows(
-    conn, entity_id: str, as_of_date: date, calendar: list[dict]
+    conn,
+    entity_id: str,
+    as_of_date: date,
+    calendar: list[dict],
+    *,
+    event_time: datetime | None = None,
 ) -> None:
     """One eps_next_q + revenue_next_q snapshot from the nearest scheduled
     report (mean = FMP's consensus estimate for it). The full upcoming
@@ -98,6 +109,7 @@ def write_earnings_rows(
     earnings-date-change trigger."""
     if not calendar:
         return
+    event_time = event_time or utcnow()
     upcoming = calendar[0]
     raw = {"earnings_calendar": calendar, "source_row": upcoming}
     metric_map = {
@@ -109,13 +121,15 @@ def write_earnings_rows(
             conn.execute(
                 """
                 INSERT INTO consensus_snapshots (
-                  id, entity_id, as_of_date, metric, fiscal_period, mean, raw
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                  id, entity_id, as_of_date, event_time, metric, fiscal_period,
+                  mean, raw
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     new_id(),
                     entity_id,
                     as_of_date,
+                    event_time,
                     metric,
                     str(upcoming.get("date") or ""),
                     upcoming.get(source_key),
@@ -124,7 +138,14 @@ def write_earnings_rows(
             )
 
 
-def write_price_target_row(conn, entity_id: str, as_of_date: date, payload: Any) -> None:
+def write_price_target_row(
+    conn,
+    entity_id: str,
+    as_of_date: date,
+    payload: Any,
+    *,
+    event_time: datetime | None = None,
+) -> None:
     if isinstance(payload, list) and payload:
         row = payload[0]
     elif isinstance(payload, dict):
@@ -133,17 +154,20 @@ def write_price_target_row(conn, entity_id: str, as_of_date: date, payload: Any)
         row = {}
     if not row:
         return
+    event_time = event_time or utcnow()
     with conn.transaction():
         conn.execute(
             """
             INSERT INTO consensus_snapshots (
-              id, entity_id, as_of_date, metric, mean, high, low, source, raw
-            ) VALUES (%s, %s, %s, 'price_target', %s, %s, %s, 'fmp', %s)
+              id, entity_id, as_of_date, event_time, metric, mean, high, low,
+              source, raw
+            ) VALUES (%s, %s, %s, %s, 'price_target', %s, %s, %s, 'fmp', %s)
             """,
             (
                 new_id(),
                 entity_id,
                 as_of_date,
+                event_time,
                 row.get("targetConsensus") or row.get("targetMean"),
                 row.get("targetHigh"),
                 row.get("targetLow"),
@@ -214,7 +238,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
     # httpx logs full request URLs at INFO — including the apikey param.
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    snapshot_consensus()
+    run_source("fmp_consensus", snapshot_consensus)
 
 
 if __name__ == "__main__":

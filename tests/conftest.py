@@ -14,6 +14,11 @@ from desk.db.migrate import apply_migrations
 from desk.db.pool import close_pool
 
 TRUNCATE_TABLES = [
+    "operational_alert_deliveries",
+    "operational_alerts",
+    "health_reports",
+    "source_runs",
+    "job_events",
     "alerts_sent",
     "dislocation_signals",
     "scores",

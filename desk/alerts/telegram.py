@@ -14,6 +14,7 @@ import httpx
 
 from config.settings import get_settings
 from desk.db.pool import connection
+from desk.ids import new_id
 
 LOG = logging.getLogger(__name__)
 
@@ -83,6 +84,21 @@ def review_summary(conn, case_id: str) -> list[dict]:
     ).fetchall()
 
 
+def pending_operational_alerts(conn) -> list[dict]:
+    return conn.execute(
+        """
+        SELECT alert.*
+        FROM operational_alerts alert
+        WHERE NOT EXISTS (
+          SELECT 1 FROM operational_alert_deliveries delivery
+          WHERE delivery.alert_id = alert.id AND delivery.channel = %s
+        )
+        ORDER BY alert.event_time, alert.id
+        """,
+        (CHANNEL,),
+    ).fetchall()
+
+
 def format_message(alert: dict, contracts: list[dict]) -> str:
     ticker = alert["primary_ticker"] or "?"
     header = {
@@ -120,6 +136,18 @@ def format_message(alert: dict, contracts: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def format_operational_message(alert: dict) -> str:
+    if alert["status"] == "recovered":
+        return "Operational health recovered\n" + alert["message"]
+    severity = str(alert["severity"]).upper()
+    lines = [f"Operational health {severity}", alert["message"]]
+    checks = (alert["payload"] or {}).get("checks", {})
+    for check_id in sorted(checks):
+        check = checks[check_id]
+        lines.append(f"{check_id}: {check.get('message', 'degraded')}")
+    return "\n".join(lines)
+
+
 def send_telegram(client: httpx.Client, token: str, chat_id: str, text: str) -> None:
     # Never build the URL into log/error strings — it carries the bot token.
     response = client.post(
@@ -141,7 +169,8 @@ def run_once(send=None) -> int:
     sent = 0
     with connection() as conn:
         alerts = pending_alerts(conn)
-        if not alerts:
+        operational_alerts = pending_operational_alerts(conn)
+        if not alerts and not operational_alerts:
             return 0
         with httpx.Client(timeout=15.0) as client:
             for alert in alerts:
@@ -171,6 +200,32 @@ def run_once(send=None) -> int:
                 sent += 1
                 LOG.info(
                     "alert sent case_id=%s state=%s", alert["case_id"], alert["to_state"]
+                )
+            for alert in operational_alerts:
+                text = format_operational_message(alert)
+                if send is not None:
+                    send(text)
+                else:
+                    send_telegram(
+                        client,
+                        settings.telegram_bot_token,
+                        settings.telegram_chat_id,
+                        text,
+                    )
+                conn.execute(
+                    """
+                    INSERT INTO operational_alert_deliveries (
+                      id, alert_id, channel, event_time
+                    ) VALUES (%s, %s, %s, now())
+                    """,
+                    (new_id(), alert["id"], CHANNEL),
+                )
+                conn.commit()
+                sent += 1
+                LOG.info(
+                    "operational alert sent alert_id=%s status=%s",
+                    alert["id"],
+                    alert["status"],
                 )
     return sent
 

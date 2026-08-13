@@ -40,7 +40,7 @@ Everything below needs only `.env` filled in (API keys + `API_BEARER_TOKEN`).
 # job worker (drives parse -> triage -> research -> forecast -> challenge)
 uv run python -m desk.jobs.run_worker
 
-# API (bearer token required on every route except /healthz)
+# API (bearer token required on every route except /livez and /healthz)
 uv run python -m desk.api.serve
 
 # ingestion (normally cron, see ops/crontab)
@@ -49,8 +49,13 @@ uv run python -m desk.jobs.snapshot_eod
 # delayed Polygon plans: defaults to previous weekday; one-shot history:
 # uv run python -m desk.jobs.snapshot_eod --backfill-days 60
 uv run python -m desk.jobs.snapshot_consensus
+uv run python -m desk.jobs.scan_dislocations
 uv run python -m desk.jobs.resolve_contracts
+uv run python -m desk.jobs.check_health
 ```
+
+Operational thresholds, readiness semantics, and replay receipts are documented
+in [`docs/operations.md`](docs/operations.md).
 
 The resolution job deterministically auto-resolves new contracts that contain
 an `auto_resolution` specification and have matching point-in-time Polygon EOD
